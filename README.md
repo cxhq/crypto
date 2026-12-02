@@ -7,6 +7,7 @@ Cryptographic libraries in `no_std` Rust.
 | Crate | Description |
 |---|---|
 | [`cx-sha2`](primitives/cx-sha2) | SHA-256, SHA-384, and SHA-512. |
+| [`cx-sha3`](primitives/cx-sha3) | SHA3-256, SHA3-512, SHAKE128, and SHAKE256. |
 
 ## Security
 

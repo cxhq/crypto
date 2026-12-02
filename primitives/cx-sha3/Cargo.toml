@@ -1,0 +1,24 @@
+[package]
+name = "cx-sha3"
+version = "1.0.0-rc.1"
+authors.workspace = true
+homepage.workspace = true
+repository.workspace = true
+license = "Apache-2.0"
+edition.workspace = true
+rust-version = "1.65"
+description = "SHA3-256, SHA3-512, SHAKE128, and SHAKE256 in no_std Rust."
+keywords = ["sha3", "keccak", "shake", "xof", "no-std"]
+categories = ["cryptography", "no-std"]
+
+[dependencies]
+
+[dev-dependencies]
+sha3 = { version = "0.10", default-features = false }
+
+[features]
+default = ["std"]
+std = []
+
+[lib]
+path = "src/lib.rs"

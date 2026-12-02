@@ -3,7 +3,7 @@
 
 [workspace]
 resolver = "2"
-members = ["primitives/cx-sha2"]
+members = ["primitives/cx-sha2", "primitives/cx-sha3"]
 
 [workspace.package]
 authors = ["cryptax"]

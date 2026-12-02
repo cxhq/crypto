@@ -32,5 +32,7 @@ jobs:
           rustup target add --toolchain ${{ matrix.rust }} aarch64-unknown-linux-gnu
           RUSTFLAGS='-C target-feature=+avx2,+bmi2,-sha' cargo +${{ matrix.rust }} build --release --no-default-features --lib -p cx-sha2 --target x86_64-unknown-linux-gnu
           RUSTFLAGS='-C target-feature=+sha2,+sha3' cargo +${{ matrix.rust }} build --release --no-default-features --lib -p cx-sha2 --target aarch64-unknown-linux-gnu
+          RUSTFLAGS='-C target-feature=+bmi1,+bmi2' cargo +${{ matrix.rust }} build --release --no-default-features --lib -p cx-sha3 --target x86_64-unknown-linux-gnu
+          RUSTFLAGS='-C target-feature=+sha3' cargo +${{ matrix.rust }} build --release --no-default-features --lib -p cx-sha3 --target aarch64-unknown-linux-gnu
       - if: matrix.os == 'ubuntu-latest' && matrix.rust == '1.97.1'
-        run: cargo +${{ matrix.rust }} package -p cx-sha2
+        run: cargo +${{ matrix.rust }} package --workspace
