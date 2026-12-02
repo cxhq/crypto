@@ -1,0 +1,21 @@
+[package]
+name = "cx-transcript"
+version = "1.0.0-rc.1"
+authors.workspace = true
+homepage.workspace = true
+repository.workspace = true
+license.workspace = true
+edition.workspace = true
+rust-version = "1.79"
+description = "Domain-separated SHA-256 transcript hashing."
+readme = "README.md"
+documentation = "https://docs.rs/cx-transcript"
+keywords = ["transcript", "domain-separation", "hash", "no-std"]
+categories = ["cryptography", "no-std"]
+
+[dependencies]
+cx-sha2.workspace = true
+
+[features]
+default = []
+std = ["cx-sha2/std"]

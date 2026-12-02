@@ -15,7 +15,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { os: ubuntu-latest, rust: '1.79.0', packages: '-p cx-sha2 -p cx-sha3' }
+          - { os: ubuntu-latest, rust: '1.79.0', packages: '-p cx-sha2 -p cx-sha3 -p cx-kdf -p cx-transcript' }
           - { os: ubuntu-latest, rust: '1.89.0', packages: '-p cx-poly1305' }
           - { os: ubuntu-latest, rust: '1.97.1' }
           - { os: ubuntu-24.04-arm, rust: '1.97.1' }

@@ -3,7 +3,13 @@
 
 [workspace]
 resolver = "2"
-members = ["primitives/cx-sha2", "primitives/cx-sha3", "primitives/cx-poly1305"]
+members = [
+    "primitives/cx-sha2",
+    "primitives/cx-sha3",
+    "primitives/cx-poly1305",
+    "crypto/cx-kdf",
+    "crypto/cx-transcript",
+]
 
 [workspace.package]
 authors = ["cryptax"]
@@ -11,6 +17,9 @@ homepage = "https://cryptax.com"
 repository = "https://github.com/cxhq/crypto"
 license = "Apache-2.0"
 edition = "2021"
+
+[workspace.dependencies]
+cx-sha2 = { path = "primitives/cx-sha2", version = "=1.0.0-rc.1", default-features = false }
 
 [profile.release]
 opt-level = 3
