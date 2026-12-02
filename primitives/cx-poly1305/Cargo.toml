@@ -1,0 +1,21 @@
+[package]
+name = "cx-poly1305"
+version = "1.0.0-rc.1"
+authors.workspace = true
+homepage.workspace = true
+repository.workspace = true
+license.workspace = true
+edition.workspace = true
+rust-version = "1.89"
+description = "Poly1305 one-time message authenticator (RFC 8439)."
+keywords = ["poly1305", "mac", "aead", "cryptography"]
+categories = ["cryptography", "no-std"]
+
+[dependencies]
+
+[dev-dependencies]
+poly1305 = { version = "0.8", default-features = false }
+
+[features]
+default = []
+std = []
