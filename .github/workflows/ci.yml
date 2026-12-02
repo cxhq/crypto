@@ -1,0 +1,36 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest, rust: '1.79.0' }
+          - { os: ubuntu-latest, rust: '1.97.1' }
+          - { os: ubuntu-24.04-arm, rust: '1.97.1' }
+          - { os: macos-latest, rust: '1.97.1' }
+          - { os: windows-latest, rust: '1.97.1' }
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install ${{ matrix.rust }} --profile minimal
+      - run: cargo +${{ matrix.rust }} test
+      - run: cargo +${{ matrix.rust }} test --no-default-features
+      - name: Build compile-time SHA backends
+        if: matrix.os == 'ubuntu-latest'
+        shell: bash
+        run: |
+          rustup target add --toolchain ${{ matrix.rust }} aarch64-unknown-linux-gnu
+          RUSTFLAGS='-C target-feature=+avx2,+bmi2,-sha' cargo +${{ matrix.rust }} build --release --no-default-features --lib -p cx-sha2 --target x86_64-unknown-linux-gnu
+          RUSTFLAGS='-C target-feature=+sha2,+sha3' cargo +${{ matrix.rust }} build --release --no-default-features --lib -p cx-sha2 --target aarch64-unknown-linux-gnu
+      - if: matrix.os == 'ubuntu-latest' && matrix.rust == '1.97.1'
+        run: cargo +${{ matrix.rust }} package -p cx-sha2

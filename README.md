@@ -1,0 +1,17 @@
+# cx-crypto
+
+Cryptographic libraries in `no_std` Rust.
+
+## Crate overview
+
+| Crate | Description |
+|---|---|
+| [`cx-sha2`](primitives/cx-sha2) | SHA-256, SHA-384, and SHA-512. |
+
+## Security
+
+Report security issues privately, as described in [SECURITY.md](SECURITY.md).
+
+## License
+
+Distributed under the [Apache License, Version 2.0](LICENSE-APACHE).

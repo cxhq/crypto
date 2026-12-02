@@ -1,0 +1,27 @@
+[package]
+name = "cx-sha2"
+version = "1.0.0-rc.1"
+authors.workspace = true
+homepage.workspace = true
+repository.workspace = true
+license.workspace = true
+edition.workspace = true
+rust-version = "1.79"
+description = "SHA-256, SHA-384, and SHA-512 with portable and accelerated backends."
+readme = "README.md"
+documentation = "https://docs.rs/cx-sha2"
+keywords = ["sha2", "sha256", "sha512", "hash", "no-std"]
+categories = ["cryptography", "no-std"]
+
+[package.metadata.docs.rs]
+all-features = true
+
+[dev-dependencies]
+# Differential test oracle.
+sha2 = { version = "0.10", default-features = false }
+
+# `std` enables runtime CPU detection. Without it, acceleration is selected
+# by compile-time target features.
+[features]
+default = ["std"]
+std = []
