@@ -48,12 +48,13 @@ pub(crate) unsafe fn compress(state: &mut [u32; 8], data: &[u8]) {
     unsafe { blocks::<false>(state, data) }
 }
 
-/// Hash a message whose padding fits in at most two blocks.
+/// Hash a message shorter than 120 bytes, so its padding fits in two blocks.
 ///
 /// # Safety
 /// The CPU must support SHA, SSE2 and SSSE3.
 #[target_feature(enable = "sha,sse2,ssse3")]
 pub(super) unsafe fn digest_short(data: &[u8]) -> [u8; 32] {
+    debug_assert!(data.len() < 2 * BLOCK - 8);
     let mut state = H256;
     // SAFETY: each branch passes complete blocks with the required features enabled.
     unsafe {
@@ -103,7 +104,7 @@ static PAD64: [u32; 64] = {
     }
     let mut t = 0;
     while t < 64 {
-        w[t] = w[t].wrapping_add(K256[t]);
+        w[t] = w[t].wrapping_add(K256.0[t]);
         t += 1;
     }
     w
@@ -124,7 +125,7 @@ unsafe fn blocks<const FIXED_PADDING: bool>(state: &mut [u32; 8], data: &[u8]) {
         let mut abef = _mm_unpackhi_epi64(hgfe, dcba);
         let mut cdgh = _mm_unpacklo_epi64(hgfe, dcba);
 
-        let constants = K256.as_ptr();
+        let constants = K256.0.as_ptr();
         for block in data.chunks_exact(BLOCK) {
             let saved = (abef, cdgh);
             let input = block.as_ptr();

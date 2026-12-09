@@ -1,8 +1,8 @@
 //! SHA-512 core (FIPS 180-4 §6.4). 64-bit words, 1024-bit blocks, 80 rounds.
 //! Shared by SHA-512 and SHA-384 (same compression, different IV and output length).
 //!
-//! `compress` dispatches to the ARMv8.2 SHA-512 backend or the x86 AVX2 message
-//! scheduler when available, and uses the portable software core otherwise.
+//! `compress` dispatches to the ARMv8.2 SHA-512 backend or the x86-64 AVX2 and BMI2
+//! kernels when available, and uses the portable software core otherwise.
 
 use crate::consts::K512;
 
@@ -13,8 +13,9 @@ use crate::consts::K512;
 ))]
 mod armv8;
 
-#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
-mod x86;
+// Soft-float x86-64 targets cannot enable SIMD in a function.
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+mod avx2;
 
 const BLOCK: usize = 128;
 
@@ -41,28 +42,12 @@ impl State512 {
 
     #[inline]
     pub(crate) fn digest(mut h: [u64; 8], data: &[u8]) -> [u8; 64] {
-        #[cfg(target_arch = "x86_64")]
-        if (data.len() < BLOCK - 16 || data.len() == BLOCK)
-            && x86::detected()
-            && x86::bmi2_available()
-        {
-            // SAFETY: detection established both AVX2 and BMI2.
-            unsafe {
-                x86::short_bmi2(&mut h, data);
-            }
-            return output(h);
+        #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+        if avx2::detected() {
+            // SAFETY: detection established AVX2 and BMI2.
+            return output(unsafe { avx2::digest(h, data) });
         }
-        let full = data.len() / BLOCK * BLOCK;
-        let (blocks, tail) = data.split_at(full);
-        if !blocks.is_empty() {
-            compress(&mut h, blocks);
-        }
-        #[cfg(target_arch = "x86_64")]
-        if tail.is_empty() && x86::detected() && x86::bmi2_available() {
-            // SAFETY: detection established both features and the message is block-aligned.
-            unsafe { x86::finish_aligned(&mut h, (data.len() as u128) * 8) };
-            return output(h);
-        }
+        let (blocks, tail) = data.split_at(data.len() / BLOCK * BLOCK);
         let mut padding = [0; 2 * BLOCK];
         let padded = if tail.len() < BLOCK - 16 {
             BLOCK
@@ -73,7 +58,7 @@ impl State512 {
         padding[tail.len()] = 0x80;
         let bits = (data.len() as u128).wrapping_mul(8);
         padding[padded - 16..padded].copy_from_slice(&bits.to_be_bytes());
-        compress(&mut h, &padding[..padded]);
+        compress_both(&mut h, blocks, &padding[..padded]);
         output(h)
     }
 
@@ -90,8 +75,7 @@ impl State512 {
             if self.buflen < BLOCK {
                 return;
             }
-            let block = self.buf;
-            compress(&mut self.h, &block);
+            compress(&mut self.h, &self.buf);
             self.buflen = 0;
         }
 
@@ -109,25 +93,17 @@ impl State512 {
     #[inline]
     pub(crate) fn finalize(mut self) -> [u8; 64] {
         let bitlen = self.total.wrapping_mul(8);
-        #[cfg(target_arch = "x86_64")]
-        if self.buflen == 0 && x86::detected() && x86::bmi2_available() {
-            // SAFETY: the buffered tail is empty and detection established both features.
-            unsafe { x86::finish_aligned(&mut self.h, bitlen) };
-            return output(self.h);
-        }
         self.buf[self.buflen] = 0x80;
         self.buflen += 1;
 
         if self.buflen > BLOCK - 16 {
             self.buf[self.buflen..].fill(0);
-            let block = self.buf;
-            compress(&mut self.h, &block);
+            compress(&mut self.h, &self.buf);
             self.buflen = 0;
         }
         self.buf[self.buflen..BLOCK - 16].fill(0);
         self.buf[BLOCK - 16..].copy_from_slice(&bitlen.to_be_bytes());
-        let block = self.buf;
-        compress(&mut self.h, &block);
+        compress(&mut self.h, &self.buf);
 
         output(self.h)
     }
@@ -142,6 +118,26 @@ fn output(h: [u64; 8]) -> [u8; 64] {
     out
 }
 
+/// Compress `first` and then `second`, each whole blocks. The AArch64 kernel takes both
+/// in one call: on Qualcomm Oryon, back-to-back calls cost a short message up to 40% more.
+#[inline]
+fn compress_both(h: &mut [u64; 8], first: &[u8], second: &[u8]) {
+    #[cfg(all(
+        target_arch = "aarch64",
+        target_endian = "little",
+        target_feature = "neon"
+    ))]
+    if armv8::detected() {
+        // SAFETY: detected() established SHA-512 and the module is gated on NEON.
+        unsafe { armv8::compress(h, first, second) };
+        return;
+    }
+    if !first.is_empty() {
+        compress(h, first);
+    }
+    compress(h, second);
+}
+
 /// Compress `data` (a whole number of 1024-bit blocks) into the chaining value,
 /// using an accelerated backend when available.
 #[inline]
@@ -153,13 +149,13 @@ fn compress(h: &mut [u64; 8], data: &[u8]) {
     ))]
     if armv8::detected() {
         // SAFETY: detected() established SHA-512 and the module is gated on NEON.
-        unsafe { armv8::compress(h, data) };
+        unsafe { armv8::compress(h, data, &[]) };
         return;
     }
-    #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
-    if x86::detected() {
-        // SAFETY: detected() established AVX2.
-        unsafe { x86::compress(h, data) };
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+    if avx2::detected() {
+        // SAFETY: detection established AVX2 and BMI2.
+        unsafe { avx2::compress(h, data) };
         return;
     }
     compress_soft(h, data);
@@ -222,7 +218,7 @@ macro_rules! round {
     }};
 }
 
-crate::soft::compression!(u64, K512, 1, 8, 7, 19, 61, 6);
+crate::soft::compression!(u64, K512.0, 1, 8, 7, 19, 61, 6);
 
 #[cfg(test)]
 mod tests {

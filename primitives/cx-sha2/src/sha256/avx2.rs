@@ -1,9 +1,23 @@
-//! Interleave SHA-256 rounds with scheduling for one or two blocks using AVX2 and BMI2.
+//! SHA-256 for x86-64 with AVX2 and BMI2, used on CPUs without the SHA extension.
+//!
+//! Two blocks share one message schedule: each 128-bit lane of a vector holds four
+//! words of one block. The schedule is extended while the first block's rounds run.
+//! The second block's rounds read the stored `W + K` words. Long runs go four blocks
+//! at a time through `wide`, which schedules the next four during the current rounds.
+//!
+//! The order of instructions inside a round is measured, not derived. On Skylake-class
+//! cores the rounds are limited by how rotates and the other integer operations are
+//! assigned to execution ports, and that assignment follows the position of each
+//! instruction in the four-wide rename groups. Reordering needs a new measurement.
 
-use super::{BLOCK, K256};
-use core::arch::x86_64::*;
+use super::{BLOCK, H256};
+use crate::consts::K256;
+use core::mem::MaybeUninit;
 
-static REVERSE: [u8; 16] = [3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12];
+mod wide;
+
+// From this many blocks the four-block path is faster (measured on Coffee Lake).
+const WIDE: usize = 32;
 
 #[inline]
 pub(super) fn detected() -> bool {
@@ -18,239 +32,471 @@ pub(super) fn detected() -> bool {
     false
 }
 
+// The assembly addresses these fields by offset: 0, 512, 544 and 576.
+#[repr(C, align(64))]
+struct Tables {
+    // Each row of four round constants appears once per lane.
+    k: [u32; 128],
+    // Gather the sigma1 results of two words into the low or the high half of a lane.
+    gather_low: [u8; 32],
+    gather_high: [u8; 32],
+    big_endian: [u8; 16],
+}
+
+const fn both_lanes(half: [u8; 16]) -> [u8; 32] {
+    let mut out = [0; 32];
+    let mut i = 0;
+    while i < 32 {
+        out[i] = half[i % 16];
+        i += 1;
+    }
+    out
+}
+
+// Rust 1.79 lets a static initializer read K256, but not a const fn.
+static TABLES: Tables = {
+    let mut k = [0; 128];
+    let mut i = 0;
+    while i < 128 {
+        k[i] = K256.0[i / 8 * 4 + i % 4];
+        i += 1;
+    }
+    Tables {
+        k,
+        gather_low: both_lanes([
+            0, 1, 2, 3, 8, 9, 10, 11, 255, 255, 255, 255, 255, 255, 255, 255,
+        ]),
+        gather_high: both_lanes([
+            255, 255, 255, 255, 255, 255, 255, 255, 0, 1, 2, 3, 8, 9, 10, 11,
+        ]),
+        big_endian: [3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12],
+    }
+};
+
+/// # Safety
+/// The CPU must support AVX2 and BMI2. `data` holds whole blocks.
+#[target_feature(enable = "avx,avx2,bmi2")]
+pub(super) unsafe fn compress(h: &mut [u32; 8], data: &[u8]) {
+    // SAFETY: the caller established the features.
+    unsafe {
+        let rest = if data.len() >= WIDE * BLOCK {
+            wide::compress(h, data)
+        } else {
+            data
+        };
+        blocks(h, rest, &[]);
+    }
+}
+
+/// One-shot digest. The padding follows the last unpaired block through the same
+/// call, so the two share a schedule.
+///
 /// # Safety
 /// The CPU must support AVX2 and BMI2.
-#[target_feature(enable = "avx2,bmi2")]
-pub(super) unsafe fn compress(h: &mut [u32; 8], data: &[u8]) {
-    // SAFETY: this entry point enables AVX2 and BMI2.
-    let data = unsafe { bulk::compress(h, data) };
-    let mut pairs = data.chunks_exact(2 * BLOCK);
-    for pair in &mut pairs {
-        // SAFETY: the pair contains two blocks and both features are enabled.
-        unsafe {
-            group::<true>(h, pair);
-        }
+#[target_feature(enable = "avx,avx2,bmi2")]
+pub(super) unsafe fn digest(data: &[u8]) -> [u32; 8] {
+    let mut h = H256;
+    let (pairs, rest) = data.split_at(data.len() / (2 * BLOCK) * (2 * BLOCK));
+    let mut tail = [0; 3 * BLOCK];
+    tail[..rest.len()].copy_from_slice(rest);
+    tail[rest.len()] = 0x80;
+    let end = (rest.len() + 9).div_ceil(BLOCK) * BLOCK;
+    let bits = (data.len() as u64).wrapping_mul(8);
+    tail[end - 8..end].copy_from_slice(&bits.to_be_bytes());
+    // SAFETY: the caller established the features. The four-block path leaves an
+    // even number of blocks, so the padding still follows the last unpaired block.
+    unsafe {
+        let rest = if pairs.len() >= WIDE * BLOCK {
+            wide::compress(&mut h, pairs)
+        } else {
+            pairs
+        };
+        blocks(&mut h, rest, &tail[..end]);
     }
-    if let Some(block) = pairs.remainder().get(..BLOCK) {
-        // SAFETY: the input contains complete blocks, leaving one last block.
-        unsafe {
-            group::<false>(h, block);
-        }
-    }
+    h
 }
 
-macro_rules! rounds4 {
-    ($a:ident, $b:ident, $c:ident, $d:ident, $e:ident, $f:ident, $g:ident, $h:ident, $words:expr) => {{
-        let w = $words;
-        round!($a, $b, $c, $d, $e, $f, $g, $h, w[0]);
-        round!($h, $a, $b, $c, $d, $e, $f, $g, w[1]);
-        round!($g, $h, $a, $b, $c, $d, $e, $f, w[2]);
-        round!($f, $g, $h, $a, $b, $c, $d, $e, w[3]);
-    }};
-}
+// 16 rows of W + K, block A in the low half of each row, then the state pointer, data
+// pointer, blocks left, the second span and the lane flag.
+#[repr(C, align(64))]
+struct Frame([MaybeUninit<u64>; 70]);
 
+/// Compress `first` and then `second` as one sequence of blocks.
+///
 /// # Safety
-/// AVX2 and BMI2 are enabled. The input holds two blocks when paired, one otherwise.
-#[inline(always)]
-unsafe fn group<const PAIRED: bool>(state: &mut [u32; 8], input: &[u8]) {
-    // SAFETY: the caller established AVX2 and the fixed mask contains 16 bytes.
-    let (mask, mut schedule) = unsafe {
-        let mask = _mm_loadu_si128(REVERSE.as_ptr().cast());
-        (
-            _mm256_broadcastsi128_si256(mask),
-            [_mm256_setzero_si256(); 4],
-        )
-    };
-    let mut words = [[0u32; 4]; 16];
-    let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = *state;
-    // SAFETY: the group contains the blocks read by load!. Each index is below
-    // four, and each schedule group selects four round constants.
+/// The CPU must support AVX2 and BMI2. Both spans hold whole blocks.
+#[inline(never)]
+#[target_feature(enable = "avx,avx2,bmi2")]
+unsafe fn blocks(state: &mut [u32; 8], first: &[u8], second: &[u8]) {
+    debug_assert!(first.len() % BLOCK == 0 && second.len() % BLOCK == 0);
+    let mut frame = Frame([MaybeUninit::uninit(); 70]);
+    // SAFETY: the assembly reads the counted blocks and TABLES and writes the state and
+    // the frame. Between blocks rsi points at the state pointer, with the other fields
+    // after it; rounded down to 64 bytes it gets there from the end of either block's
+    // rows. The pointers are widened because x32 passes them in 32 bits.
     unsafe {
-        macro_rules! load {
-            ($i:literal) => {{
-                let p = input.as_ptr().add(16 * $i);
-                let lo = _mm_loadu_si128(p.cast());
-                let hi = if PAIRED {
-                    _mm_loadu_si128(p.add(BLOCK).cast())
-                } else {
-                    lo
-                };
-                let v = _mm256_shuffle_epi8(_mm256_set_m128i(hi, lo), mask);
-                schedule[$i] = v;
-                split(v, $i, &mut words)
-            }};
-        }
-        rounds4!(a, b, c, d, e, f, g, h, load!(0));
-        rounds4!(e, f, g, h, a, b, c, d, load!(1));
-        rounds4!(a, b, c, d, e, f, g, h, load!(2));
-        rounds4!(e, f, g, h, a, b, c, d, load!(3));
-        for base in (4..16).step_by(4) {
-            macro_rules! extend {
-                ($i:literal) => {{
-                    let next = schedule4(
-                        schedule[$i],
-                        schedule[($i + 1) & 3],
-                        schedule[($i + 2) & 3],
-                        schedule[($i + 3) & 3],
-                    );
-                    schedule[$i] = next;
-                    split(next, base + $i, &mut words)
-                }};
-            }
-            rounds4!(a, b, c, d, e, f, g, h, extend!(0));
-            rounds4!(e, f, g, h, a, b, c, d, extend!(1));
-            rounds4!(a, b, c, d, e, f, g, h, extend!(2));
-            rounds4!(e, f, g, h, a, b, c, d, extend!(3));
-        }
-    }
-    for (word, result) in state.iter_mut().zip([a, b, c, d, e, f, g, h]) {
-        *word = word.wrapping_add(result);
-    }
-    if PAIRED {
-        rounds(state, &words);
-    }
-}
-
-#[inline(always)]
-unsafe fn schedule4(w16: __m256i, next: __m256i, prev2: __m256i, prev: __m256i) -> __m256i {
-    // SAFETY: the AVX2 caller establishes the feature for these operations.
-    unsafe {
-        let (base, sigma0) = partial(w16, next, prev2, prev);
-        let first = _mm256_add_epi32(
-            base,
-            _mm256_add_epi32(sigma0, sigma1(_mm256_srli_si256::<8>(prev))),
+        core::arch::asm!(
+            // One round. off is the offset of its W + K word.
+            ".macro cx_round a,b,c,d,e,f,g,h,x,y,off",
+            r"    add \h, [rsi + \off]",
+            r"    add \a, r12d",
+            r"    mov \y, \f",
+            r"    xor \y, \g",
+            r"    and \y, \e",
+            r"    xor \y, \g",
+            r"    lea \h, [\h + \y]",
+            r"    rorx \y, \e, 6",
+            r"    rorx r13d, \e, 11",
+            r"    xor \y, r13d",
+            r"    rorx r13d, \e, 25",
+            r"    xor \y, r13d",
+            r"    lea \h, [\h + \y]",
+            r"    add \d, \h",
+            r"    mov \y, \a",
+            r"    xor \y, \b",
+            r"    and \x, \y",
+            r"    xor \x, \b",
+            r"    rorx r12d, \a, 2",
+            r"    rorx r13d, \a, 13",
+            r"    lea \h, [\h + \x]",
+            "    xor r12d, r13d",
+            r"    rorx r13d, \a, 22",
+            "    xor r12d, r13d",
+            ".endm",
+            // Four rounds of block A and, woven in, the schedule row sixteen rounds ahead for both blocks.
+            ".macro cx_quad a,b,c,d,e,f,g,h,x0,x1,x2,x3,row",
+            r"    vpalignr ymm4, \x1, \x0, 4",
+            r"    add \h, [rsi + \row]",
+            r"    mov r15d, \f",
+            r"    lea \a, [\a + r12d]",
+            r"    vpalignr ymm7, \x3, \x2, 4",
+            r"    xor r15d, \g",
+            r"    and r15d, \e",
+            r"    xor r15d, \g",
+            "    vpsrld ymm6, ymm4, 7",
+            r"    lea \h, [\h + r15d]",
+            r"    rorx r15d, \e, 6",
+            r"    rorx r13d, \e, 11",
+            r"    vpaddd \x0, \x0, ymm7",
+            "    xor r15d, r13d",
+            r"    rorx r13d, \e, 25",
+            "    xor r15d, r13d",
+            "    vpsrld ymm7, ymm4, 3",
+            r"    lea \h, [\h + r15d]",
+            r"    add \d, \h",
+            "    vpslld ymm5, ymm4, 14",
+            r"    mov r15d, \a",
+            r"    rorx r13d, \a, 13",
+            r"    xor r15d, \b",
+            "    and r14d, r15d",
+            "    vpxor ymm4, ymm7, ymm6",
+            r"    vpshufd ymm7, \x3, 0xfa",
+            r"    xor r14d, \b",
+            r"    rorx r12d, \a, 2",
+            "    vpsrld ymm6, ymm6, 11",
+            r"    lea \h, [\h + r14d]",
+            "    xor r12d, r13d",
+            r"    rorx r13d, \a, 22",
+            "    vpxor ymm4, ymm4, ymm5",
+            "    xor r12d, r13d",
+            r"    add \g, [rsi + \row + 4]",
+            r"    mov r14d, \e",
+            r"    lea \h, [\h + r12d]",
+            r"    xor r14d, \f",
+            r"    and r14d, \d",
+            r"    xor r14d, \f",
+            r"    lea \g, [\g + r14d]",
+            r"    rorx r14d, \d, 6",
+            r"    rorx r13d, \d, 11",
+            "    vpslld ymm5, ymm5, 11",
+            "    xor r14d, r13d",
+            r"    rorx r13d, \d, 25",
+            "    xor r14d, r13d",
+            r"    lea \g, [\g + r14d]",
+            r"    add \c, \g",
+            r"    mov r14d, \h",
+            r"    rorx r13d, \h, 13",
+            "    vpxor ymm4, ymm4, ymm6",
+            r"    xor r14d, \a",
+            "    and r15d, r14d",
+            r"    xor r15d, \a",
+            "    vpsrld ymm6, ymm7, 10",
+            "    vpxor ymm4, ymm4, ymm5",
+            r"    rorx r12d, \h, 2",
+            r"    lea \g, [\g + r15d]",
+            "    xor r12d, r13d",
+            r"    rorx r13d, \h, 22",
+            "    vpsrlq ymm7, ymm7, 17",
+            "    xor r12d, r13d",
+            r"    add \f, [rsi + \row + 8]",
+            r"    mov r15d, \d",
+            r"    lea \g, [\g + r12d]",
+            r"    xor r15d, \e",
+            r"    and r15d, \c",
+            r"    xor r15d, \e",
+            r"    lea \f, [\f + r15d]",
+            r"    vpaddd \x0, \x0, ymm4",
+            "    vpxor ymm6, ymm6, ymm7",
+            "    vpsrlq ymm7, ymm7, 2",
+            "    vpxor ymm6, ymm6, ymm7",
+            r"    rorx r15d, \c, 6",
+            r"    rorx r13d, \c, 11",
+            "    vpshufb ymm6, ymm6, ymm8",
+            "    xor r15d, r13d",
+            r"    rorx r13d, \c, 25",
+            "    xor r15d, r13d",
+            r"    lea \f, [\f + r15d]",
+            r"    add \b, \f",
+            r"    mov r15d, \g",
+            r"    vpaddd \x0, \x0, ymm6",
+            r"    vpshufd ymm7, \x0, 0x50",
+            r"    rorx r13d, \g, 13",
+            r"    xor r15d, \h",
+            "    and r14d, r15d",
+            r"    xor r14d, \h",
+            r"    rorx r12d, \g, 2",
+            r"    lea \f, [\f + r14d]",
+            "    xor r12d, r13d",
+            r"    rorx r13d, \g, 22",
+            "    xor r12d, r13d",
+            r"    add \e, [rsi + \row + 12]",
+            r"    mov r14d, \c",
+            r"    lea \f, [\f + r12d]",
+            r"    xor r14d, \d",
+            "    vpsrld ymm6, ymm7, 10",
+            "    vpsrlq ymm7, ymm7, 17",
+            r"    and r14d, \b",
+            r"    xor r14d, \d",
+            r"    lea \e, [\e + r14d]",
+            "    vpxor ymm6, ymm6, ymm7",
+            "    vpsrlq ymm7, ymm7, 2",
+            r"    rorx r14d, \b, 6",
+            r"    rorx r13d, \b, 11",
+            "    xor r14d, r13d",
+            r"    rorx r13d, \b, 25",
+            "    xor r14d, r13d",
+            "    vpxor ymm6, ymm6, ymm7",
+            r"    lea \e, [\e + r14d]",
+            r"    add \a, \e",
+            r"    mov r14d, \f",
+            r"    rorx r13d, \f, 13",
+            r"    xor r14d, \g",
+            "    and r15d, r14d",
+            "    vpshufb ymm6, ymm6, ymm9",
+            r"    xor r15d, \g",
+            r"    rorx r12d, \f, 2",
+            r"    lea \e, [\e + r15d]",
+            "    xor r12d, r13d",
+            r"    rorx r13d, \f, 22",
+            "    xor r12d, r13d",
+            r"    vpaddd \x0, \x0, ymm6",
+            r"    vpaddd ymm6, \x0, [rdi + \row]",
+            r"    vmovdqa [rsi + \row + 128], ymm6",
+            ".endm",
+            "mov [r9 + 512], rdi",
+            "mov [r9 + 520], rsi",
+            "mov [r9 + 528], rdx",
+            "mov [r9 + 536], rcx",
+            "mov [r9 + 544], r8",
+            "mov dword ptr [r9 + 552], 0",
+            "lea rsi, [r9 + 512]",
+            "vbroadcasti128 ymm10, [rip + {tables} + 576]",
+            "vmovdqa ymm8, [rip + {tables} + 512]",
+            "vmovdqa ymm9, [rip + {tables} + 544]",
+            "mov eax, [rdi + 0]",
+            "mov {s1:e}, [rdi + 4]",
+            "mov ecx, [rdi + 8]",
+            "mov edx, [rdi + 12]",
+            "mov r8d, [rdi + 16]",
+            "mov r9d, [rdi + 20]",
+            "mov r10d, [rdi + 24]",
+            "mov r11d, [rdi + 28]",
+            "cmp qword ptr [rsi + 16], 0",
+            "je 29f",
+            // Next pair: load both blocks (a lone last block twice) and store W + K rows 0 to 3.
+            ".p2align 5",
+            "20:",
+            "mov r12, [rsi + 8]",
+            "lea r13, [r12 + 64]",
+            "cmp qword ptr [rsi + 16], 1",
+            "cmove r13, r12",
+            "lea r14, [r12 + 128]",
+            "mov [rsi + 8], r14",
+            "prefetcht0 [r12 + 128]",
+            "prefetcht0 [r12 + 192]",
+            "lea rdi, [rip + {tables}]",
+            "vmovdqu xmm0, [r12 + 0]",
+            "vinserti128 ymm0, ymm0, [r13 + 0], 1",
+            "vpshufb ymm0, ymm0, ymm10",
+            "vmovdqu xmm1, [r12 + 16]",
+            "vinserti128 ymm1, ymm1, [r13 + 16], 1",
+            "vpshufb ymm1, ymm1, ymm10",
+            "vmovdqu xmm2, [r12 + 32]",
+            "vinserti128 ymm2, ymm2, [r13 + 32], 1",
+            "vpshufb ymm2, ymm2, ymm10",
+            "vmovdqu xmm3, [r12 + 48]",
+            "vinserti128 ymm3, ymm3, [r13 + 48], 1",
+            "vpshufb ymm3, ymm3, ymm10",
+            "vpaddd ymm4, ymm0, [rdi + 0]",
+            "vmovdqa [rsi - 512], ymm4",
+            "vpaddd ymm4, ymm1, [rdi + 32]",
+            "vmovdqa [rsi - 480], ymm4",
+            "vpaddd ymm4, ymm2, [rdi + 64]",
+            "vmovdqa [rsi - 448], ymm4",
+            "vpaddd ymm4, ymm3, [rdi + 96]",
+            "vmovdqa [rsi - 416], ymm4",
+            "add rdi, 128",
+            "sub rsi, 512",
+            "xor r12d, r12d",
+            "mov r14d, {s1:e}",
+            "xor r14d, ecx",
+            "nop",
+            // Rounds 0 to 47 of block A.
+            ".p2align 5",
+            "21:",
+            "cx_quad eax,{s1:e},ecx,edx,r8d,r9d,r10d,r11d,ymm0,ymm1,ymm2,ymm3,0",
+            "cx_quad r8d,r9d,r10d,r11d,eax,{s1:e},ecx,edx,ymm1,ymm2,ymm3,ymm0,32",
+            "cx_quad eax,{s1:e},ecx,edx,r8d,r9d,r10d,r11d,ymm2,ymm3,ymm0,ymm1,64",
+            "cx_quad r8d,r9d,r10d,r11d,eax,{s1:e},ecx,edx,ymm3,ymm0,ymm1,ymm2,96",
+            "lea r13, [rip + {tables} + 512]",
+            "add rsi, 128",
+            "add rdi, 128",
+            "cmp rdi, r13",
+            "jne 21b",
+            "lea rdi, [rsi + 128]",
+            // Rounds without scheduling: the rest of block A, later all of block B (the high half of each row).
+            ".p2align 5",
+            "22:",
+            "cx_round eax,{s1:e},ecx,edx,r8d,r9d,r10d,r11d,r14d,r15d,0",
+            "cx_round r11d,eax,{s1:e},ecx,edx,r8d,r9d,r10d,r15d,r14d,4",
+            "cx_round r10d,r11d,eax,{s1:e},ecx,edx,r8d,r9d,r14d,r15d,8",
+            "cx_round r9d,r10d,r11d,eax,{s1:e},ecx,edx,r8d,r15d,r14d,12",
+            "cx_round r8d,r9d,r10d,r11d,eax,{s1:e},ecx,edx,r14d,r15d,32",
+            "cx_round edx,r8d,r9d,r10d,r11d,eax,{s1:e},ecx,r15d,r14d,36",
+            "cx_round ecx,edx,r8d,r9d,r10d,r11d,eax,{s1:e},r14d,r15d,40",
+            "cx_round {s1:e},ecx,edx,r8d,r9d,r10d,r11d,eax,r15d,r14d,44",
+            "nop",
+            "nop",
+            "add rsi, 64",
+            "cmp rsi, rdi",
+            "jne 22b",
+            "and rsi, -64",
+            // Feed-forward, then block B, the next pair, or the end.
+            "add eax, r12d",
+            "mov rdi, [rsi]",
+            "add eax, [rdi + 0]",
+            "mov [rdi + 0], eax",
+            "add {s1:e}, [rdi + 4]",
+            "mov [rdi + 4], {s1:e}",
+            "add ecx, [rdi + 8]",
+            "mov [rdi + 8], ecx",
+            "add edx, [rdi + 12]",
+            "mov [rdi + 12], edx",
+            "add r8d, [rdi + 16]",
+            "mov [rdi + 16], r8d",
+            "add r9d, [rdi + 20]",
+            "mov [rdi + 20], r9d",
+            "add r10d, [rdi + 24]",
+            "mov [rdi + 24], r10d",
+            "add r11d, [rdi + 28]",
+            "mov [rdi + 28], r11d",
+            "sub qword ptr [rsi + 16], 1",
+            "jz 29f",
+            "xor dword ptr [rsi + 40], 1",
+            "jz 20b",
+            "lea rdi, [rsi + 16]",
+            "sub rsi, 496",
+            "xor r12d, r12d",
+            "mov r14d, {s1:e}",
+            "xor r14d, ecx",
+            "jmp 22b",
+            // Continue with the second span, if any.
+            "29:",
+            "mov r12, [rsi + 32]",
+            "test r12, r12",
+            "jz 30f",
+            "mov [rsi + 16], r12",
+            "mov qword ptr [rsi + 32], 0",
+            "mov r12, [rsi + 24]",
+            "mov [rsi + 8], r12",
+            "mov dword ptr [rsi + 40], 0",
+            "jmp 20b",
+            "30:",
+            "vzeroupper",
+            ".purgem cx_round",
+            ".purgem cx_quad",
+            tables = sym TABLES,
+            s1 = out(reg) _,
+            inout("rdi") state.as_mut_ptr() as usize as u64 => _,
+            inout("rsi") first.as_ptr() as usize as u64 => _,
+            inout("rdx") (first.len() / BLOCK) as u64 => _,
+            inout("rcx") second.as_ptr() as usize as u64 => _,
+            inout("r8") (second.len() / BLOCK) as u64 => _,
+            inout("r9") frame.0.as_mut_ptr() as usize as u64 => _,
+            out("rax") _, out("r10") _, out("r11") _,
+            out("r12") _, out("r13") _, out("r14") _, out("r15") _,
+            out("ymm0") _, out("ymm1") _, out("ymm2") _, out("ymm3") _, out("ymm4") _, out("ymm5") _,
+            out("ymm6") _, out("ymm7") _, out("ymm8") _, out("ymm9") _, out("ymm10") _,
+            // vzeroupper clears the upper halves of the rest.
+            out("ymm11") _, out("ymm12") _, out("ymm13") _, out("ymm14") _, out("ymm15") _,
         );
-        // The upper two words depend on the lower two just computed.
-        _mm256_add_epi32(first, sigma1(_mm256_slli_si256::<8>(first)))
     }
 }
-
-#[inline(always)]
-unsafe fn partial(
-    w16: __m256i,
-    next: __m256i,
-    prev2: __m256i,
-    prev: __m256i,
-) -> (__m256i, __m256i) {
-    // SAFETY: the caller enables AVX2.
-    unsafe {
-        let w15 = _mm256_alignr_epi8::<4>(next, w16);
-        let w7 = _mm256_alignr_epi8::<4>(prev, prev2);
-        let sigma0 = _mm256_xor_si256(
-            _mm256_xor_si256(
-                _mm256_or_si256(_mm256_srli_epi32::<7>(w15), _mm256_slli_epi32::<25>(w15)),
-                _mm256_or_si256(_mm256_srli_epi32::<18>(w15), _mm256_slli_epi32::<14>(w15)),
-            ),
-            _mm256_srli_epi32::<3>(w15),
-        );
-        (_mm256_add_epi32(w16, w7), sigma0)
-    }
-}
-
-#[inline(always)]
-unsafe fn bulk_base<const I: usize>(ring: &[__m256i; 4]) -> __m256i {
-    // SAFETY: the caller enables AVX2 and I selects one of the four rows.
-    unsafe {
-        let (sum, sigma0) = partial(
-            ring[I],
-            ring[(I + 1) & 3],
-            ring[(I + 2) & 3],
-            ring[(I + 3) & 3],
-        );
-        _mm256_add_epi32(sum, sigma0)
-    }
-}
-
-#[inline(always)]
-unsafe fn sigma1(w: __m256i) -> __m256i {
-    // SAFETY: the AVX2 caller establishes the feature for these operations.
-    unsafe {
-        _mm256_xor_si256(
-            _mm256_xor_si256(
-                _mm256_or_si256(_mm256_srli_epi32::<17>(w), _mm256_slli_epi32::<15>(w)),
-                _mm256_or_si256(_mm256_srli_epi32::<19>(w), _mm256_slli_epi32::<13>(w)),
-            ),
-            _mm256_srli_epi32::<10>(w),
-        )
-    }
-}
-
-#[inline(always)]
-unsafe fn split(vector: __m256i, group: usize, saved: &mut [[u32; 4]; 16]) -> [u32; 4] {
-    // SAFETY: group indexes four constants. Each vector half fits four words.
-    unsafe {
-        let k = _mm_loadu_si128(K256.as_ptr().add(4 * group).cast());
-        let sums = _mm256_add_epi32(vector, _mm256_broadcastsi128_si256(k));
-        let mut halves = [[0; 4]; 2];
-        _mm256_storeu_si256(halves.as_mut_ptr().cast(), sums);
-        saved[group] = halves[1];
-        halves[0]
-    }
-}
-
-#[inline(always)]
-fn rounds(state: &mut [u32; 8], words: &[[u32; 4]; 16]) {
-    let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = *state;
-    for pair in words.chunks_exact(2) {
-        rounds4!(a, b, c, d, e, f, g, h, pair[0]);
-        rounds4!(e, f, g, h, a, b, c, d, pair[1]);
-    }
-    for (word, result) in state.iter_mut().zip([a, b, c, d, e, f, g, h]) {
-        *word = word.wrapping_add(result);
-    }
-}
-
-#[inline(always)]
-unsafe fn bulk_words<const I: usize>(ring: &[__m256i; 4]) -> __m256i {
-    // SAFETY: the bulk caller enables AVX2. All four ring indices are fixed.
-    unsafe {
-        schedule4(
-            ring[I],
-            ring[(I + 1) & 3],
-            ring[(I + 2) & 3],
-            ring[(I + 3) & 3],
-        )
-    }
-}
-
-crate::x86_bulk::backend!(
-    u32,
-    64,
-    4,
-    1024,
-    K256,
-    REVERSE,
-    _mm256_add_epi32,
-    "6",
-    "11",
-    "25",
-    "2",
-    "13",
-    "22",
-    "0,4,8,12,32,36,40,44",
-    "cx_eight {a:e},{b:e},{c:e},{d:e},{e:e},{f:e},{g:e},{h:e},{t:e},{v:e},{x:e},{y:e}",
-);
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn message() -> [u8; 100 * BLOCK + 40] {
+        core::array::from_fn(|i| (i * 43 + i / 17) as u8)
+    }
+
     #[test]
-    fn paired_schedule_matches_portable() {
+    fn blocks_match_portable() {
         if !detected() {
             return;
         }
-        let data: [u8; 97 * BLOCK + 31] = core::array::from_fn(|i| (i * 43 + i / 17) as u8);
-        for blocks in (0..=9).chain(14..=20).chain(62..=68).chain([95, 96, 97]) {
-            for offset in 0..32 {
-                let message = &data[offset..offset + blocks * BLOCK];
-                let mut expected = super::super::H256.map(|word| word ^ offset as u32);
+        let data = message();
+        let counts = (0..=9).chain(14..=20).chain(31..=33).chain(62..=68);
+        for count in counts.chain([95, 96, 97]) {
+            for offset in [0, 1, 31] {
+                let input = &data[offset..offset + count * BLOCK];
+                let mut expected = H256.map(|word| word ^ offset as u32);
                 let mut actual = expected;
-                super::super::compress_soft(&mut expected, message);
-                // SAFETY: detection passed and message contains complete blocks.
-                unsafe { compress(&mut actual, message) };
+                super::super::compress_soft(&mut expected, input);
+                // SAFETY: detection passed and the input holds whole blocks.
+                unsafe { compress(&mut actual, input) };
                 assert_eq!(actual, expected);
+                // The same blocks split over both spans.
+                for second in 1..=count.min(3) {
+                    let (head, tail) = input.split_at((count - second) * BLOCK);
+                    let mut split = H256.map(|word| word ^ offset as u32);
+                    // SAFETY: as above.
+                    unsafe { blocks(&mut split, head, tail) };
+                    assert_eq!(split, expected);
+                }
             }
+        }
+    }
+
+    #[test]
+    fn one_shot_matches_streaming_padding() {
+        if !detected() {
+            return;
+        }
+        let data = message();
+        let lengths = [1023, 1024, 1025, 2047, 2048, 2049, 4095, 4096, 4097, 6400];
+        for length in (0..=520).chain(lengths) {
+            let input = &data[..length];
+            let mut padded = [0u8; 101 * BLOCK + 40];
+            padded[..length].copy_from_slice(input);
+            padded[length] = 0x80;
+            let end = (length + 9).div_ceil(BLOCK) * BLOCK;
+            padded[end - 8..end].copy_from_slice(&(length as u64 * 8).to_be_bytes());
+            let mut expected = H256;
+            super::super::compress_soft(&mut expected, &padded[..end]);
+            // SAFETY: detection passed.
+            assert_eq!(unsafe { digest(input) }, expected, "length {length}");
         }
     }
 }

@@ -31,10 +31,13 @@ jobs:
         shell: bash
         run: |
           rustup target add --toolchain ${{ matrix.rust }} aarch64-unknown-linux-gnu
-          RUSTFLAGS='-C target-feature=+avx2,+bmi2,-sha' cargo +${{ matrix.rust }} build --release --no-default-features --lib -p cx-sha2 --target x86_64-unknown-linux-gnu
+          RUSTFLAGS='-C target-feature=+avx2,+bmi2,-sha' cargo +${{ matrix.rust }} test --no-default-features -p cx-sha2
           RUSTFLAGS='-C target-feature=+sha2,+sha3' cargo +${{ matrix.rust }} build --release --no-default-features --lib -p cx-sha2 --target aarch64-unknown-linux-gnu
           RUSTFLAGS='-C target-feature=+bmi1,+bmi2' cargo +${{ matrix.rust }} build --release --no-default-features --lib -p cx-sha3 --target x86_64-unknown-linux-gnu
           RUSTFLAGS='-C target-feature=+sha3' cargo +${{ matrix.rust }} build --release --no-default-features --lib -p cx-sha3 --target aarch64-unknown-linux-gnu
+      - name: Test compile-time SHA-2 backends
+        if: matrix.os == 'ubuntu-24.04-arm'
+        run: RUSTFLAGS='-C target-feature=+sha2,+sha3' cargo +${{ matrix.rust }} test --no-default-features -p cx-sha2
       - name: Build Poly1305 NEON backend
         if: matrix.rust == '1.89.0'
         shell: bash

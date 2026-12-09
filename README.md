@@ -25,4 +25,10 @@ Report security issues privately, as described in [SECURITY.md](SECURITY.md).
 
 ## License
 
-Distributed under the [Apache License, Version 2.0](LICENSE-APACHE).
+Distributed under the [Apache License, Version 2.0](LICENSE-APACHE), without any warranty.
+
+## AI use and internal review
+
+The library is developed with AI models, mainly OpenAI's GPT and Anthropic's Claude.
+
+Internal benchmarks and AI reviews are available at [crypto-audit.cryptax.com](https://crypto-audit.cryptax.com).

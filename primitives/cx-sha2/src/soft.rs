@@ -21,7 +21,7 @@ macro_rules! majority {
 }
 
 macro_rules! compression {
-    ($word:ty, $constants:ident, $s0a:literal, $s0b:literal, $s0c:literal,
+    ($word:ty, $constants:expr, $s0a:literal, $s0b:literal, $s0c:literal,
      $s1a:literal, $s1b:literal, $s1c:literal) => {
         fn compress_soft(state: &mut [$word; 8], data: &[u8]) {
             for block in data.chunks_exact(BLOCK) {

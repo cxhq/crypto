@@ -11,7 +11,8 @@ use crate::consts::{H256, K256};
     target_feature = "neon"
 ))]
 mod armv8;
-#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+// SSE2 implies x86. Soft-float x86 targets cannot enable SIMD in a function.
+#[cfg(target_feature = "sse2")]
 mod x86;
 
 const BLOCK: usize = 64;
@@ -83,24 +84,22 @@ impl State256 {
 
     #[inline]
     pub(crate) fn digest(data: &[u8]) -> [u8; 32] {
-        #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+        #[cfg(target_feature = "sse2")]
         if data.len() < 2 * BLOCK - 8 && x86::detected() {
             // SAFETY: detection established SHA, SSE2 and SSSE3.
             return unsafe { x86::digest_short(data) };
         }
 
-        let mut h = H256;
-        let full = if data.len() < 2 * BLOCK - 8 {
-            0
-        } else {
-            data.len() / BLOCK * BLOCK
-        };
-        let (blocks, tail) = data.split_at(full);
-        if !blocks.is_empty() {
-            compress(&mut h, blocks);
+        #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+        if !x86::detected() && avx2::detected() {
+            // SAFETY: detection established AVX2 and BMI2.
+            return output(unsafe { avx2::digest(data) });
         }
+
+        let mut h = H256;
+        let (blocks, tail) = data.split_at(data.len() / BLOCK * BLOCK);
         let mut padding = [0; 2 * BLOCK];
-        compress(&mut h, pad(&mut padding, tail, data.len()));
+        compress_both(&mut h, blocks, pad(&mut padding, tail, data.len()));
         output(h)
     }
 
@@ -180,11 +179,31 @@ fn output(h: [u32; 8]) -> [u8; 32] {
     out
 }
 
+/// Compress `first` and then `second`, each whole blocks. The AArch64 kernel takes both
+/// in one call: on Qualcomm Oryon, back-to-back calls cost a short message up to 40% more.
+#[inline]
+fn compress_both(h: &mut [u32; 8], first: &[u8], second: &[u8]) {
+    #[cfg(all(
+        target_arch = "aarch64",
+        target_endian = "little",
+        target_feature = "neon"
+    ))]
+    if armv8::detected() {
+        // SAFETY: detected() established SHA-256 and the module is gated on NEON.
+        unsafe { armv8::compress(h, first, second) };
+        return;
+    }
+    if !first.is_empty() {
+        compress(h, first);
+    }
+    compress(h, second);
+}
+
 /// Compress `data` (a whole number of 512-bit blocks) into the chaining value,
 /// using hardware SHA when available.
 #[inline]
 fn compress(h: &mut [u32; 8], data: &[u8]) {
-    #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+    #[cfg(target_feature = "sse2")]
     if x86::detected() {
         // SAFETY: detected() established the sha/sse2/ssse3 features.
         unsafe { x86::compress(h, data) };
@@ -197,10 +216,10 @@ fn compress(h: &mut [u32; 8], data: &[u8]) {
     ))]
     if armv8::detected() {
         // SAFETY: detected() established SHA-256 and the module is gated on NEON.
-        unsafe { armv8::compress(h, data) };
+        unsafe { armv8::compress(h, data, &[]) };
         return;
     }
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
     if avx2::detected() {
         // SAFETY: detection established AVX2 and BMI2. Data contains full blocks.
         unsafe { avx2::compress(h, data) };
@@ -224,10 +243,10 @@ macro_rules! round {
     }};
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
 mod avx2;
 
-crate::soft::compression!(u32, K256, 7, 18, 3, 17, 19, 10);
+crate::soft::compression!(u32, K256.0, 7, 18, 3, 17, 19, 10);
 
 #[cfg(test)]
 mod tests {

@@ -2,12 +2,18 @@
 //! SHA-256, SHA-384, and SHA-512 from FIPS 180-4.
 //!
 //! Compression uses no message-dependent table lookups or branches. SHA-256
-//! uses SHA-NI or, on x86-64, AVX2/BMI2. SHA-384/512 use AVX2 where available.
-//! On AArch64, the hardware paths use the corresponding SHA instructions.
-//! The `std` feature enables runtime CPU detection.
+//! uses SHA-NI or, on x86-64, AVX2/BMI2. SHA-384/512 use AVX2/BMI2 on x86-64,
+//! and with `std` AVX-512 on AMD family 1Ah (measured on Zen 5).
+//! On little-endian AArch64 with NEON, the hardware paths use the corresponding
+//! SHA instructions.
+//! The `std` feature enables runtime CPU detection. Without it, target features
+//! select the backends and no CPUID is read.
 //!
 //! SHA-256 accepts messages shorter than 2⁶¹ bytes. SHA-384 and SHA-512
-//! accept messages shorter than 2¹²⁵ bytes (FIPS 180-4 §5.1).
+//! accept messages shorter than 2¹²⁵ bytes (FIPS 180-4 §5.1). Longer input is
+//! not rejected: the length in the padding wraps.
+//!
+//! This crate does not erase memory after use.
 //!
 //! ```
 //! use cx_sha2::Sha256;
@@ -22,8 +28,6 @@ mod consts;
 mod sha256;
 mod sha512;
 mod soft;
-#[cfg(target_arch = "x86_64")]
-mod x86_bulk;
 
 use consts::{H384, H512};
 use sha256::State256;
@@ -37,9 +41,8 @@ pub struct Sha256 {
 
 /// Compact SHA-256 state after a whole number of compression blocks.
 ///
-/// Reuse this snapshot to hash several suffixes after the same prefix.
-/// Protect a snapshot of a keyed prefix like the key itself. The state is
-/// not wiped on drop.
+/// Reuse this snapshot to hash several suffixes after the same prefix, such as
+/// HMAC's padded keys. A snapshot of a secret prefix is as secret as the prefix.
 #[derive(Clone)]
 pub struct Sha256Midstate {
     h: [u32; 8],
@@ -160,9 +163,34 @@ sha512_hash!(/// SHA-384 → 48 bytes.
 sha512_hash!(/// SHA-512 → 64 bytes.
     Sha512, H512, 64);
 
+// The state may hold key material, so `Debug` shows only the type.
+macro_rules! redacted_debug {
+    ($($name:ident),*) => {$(
+        impl core::fmt::Debug for $name {
+            fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+                f.debug_struct(stringify!($name)).finish_non_exhaustive()
+            }
+        }
+    )*};
+}
+
+redacted_debug!(Sha256, Sha256Midstate, Sha384, Sha512);
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn debug_shows_no_state() {
+        extern crate std;
+        let mut hash = Sha256::new();
+        hash.update(&[0x5a; 64]);
+        let midstate = hash.midstate().unwrap();
+        assert_eq!(std::format!("{hash:?}"), "Sha256 { .. }");
+        assert_eq!(std::format!("{midstate:?}"), "Sha256Midstate { .. }");
+        assert_eq!(std::format!("{:?}", Sha384::new()), "Sha384 { .. }");
+        assert_eq!(std::format!("{:?}", Sha512::new()), "Sha512 { .. }");
+    }
 
     // Test vectors: NIST FIPS 180-4 (Secure Hash Standard) + NIST CSRC example values.
     // https://nvlpubs.nist.gov/nistpubs/FIPS/NIST.FIPS.180-4.pdf

@@ -1,11 +1,10 @@
 # cx-sha2
 
-SHA-256 / SHA-384 / SHA-512, with hardware acceleration.
+SHA-256, SHA-384 and SHA-512 from
+[FIPS 180-4](https://nvlpubs.nist.gov/nistpubs/FIPS/NIST.FIPS.180-4.pdf), with hardware
+acceleration and no dependencies.
 
-Concrete, trait-free hash primitives from [FIPS 180-4], with no runtime
-dependencies. SHA-256 can use SHA-NI or, on x86-64, AVX2 with BMI2.
-SHA-384/512 can use AVX2. On AArch64, the crate can use Arm SHA instructions.
-All targets have a portable fallback.
+This crate does not erase memory after use.
 
 ## Usage
 
@@ -25,14 +24,13 @@ assert_eq!(h.finalize(), digest);
 ## Features
 
 - **`std`** *(default)* enables runtime CPU detection for the hardware backends.
+  On iOS, runtime detection of the SHA-512 instructions needs Rust 1.99 or later.
 - Without `std`, use target features to select acceleration for a known CPU.
-  On x86, use `+sha,+sse2,+ssse3` for SHA-256 and `+avx2` for SHA-384/512.
-  On x86-64, `+avx2,+bmi2` enables the SHA-256 fallback and faster
-  scalar rounds for SHA-384/512.
+  On x86, use `+sha,+sse2,+ssse3` for SHA-256.
+  On x86-64, `+avx2,+bmi2` enables the SHA-256 fallback and the SHA-384/512
+  backend. The AVX-512 path needs `std`, because only CPUID tells the CPU family.
   On AArch64, use `+sha2,+sha3`.
 
 ## License
 
 Apache-2.0
-
-[FIPS 180-4]: https://nvlpubs.nist.gov/nistpubs/FIPS/NIST.FIPS.180-4.pdf
