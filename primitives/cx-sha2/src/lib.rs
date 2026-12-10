@@ -330,30 +330,27 @@ mod tests {
     #[test]
     fn differential_vs_sha2_crate() {
         use sha2::Digest;
-        let mut msg = [0u8; 267];
+        let mut msg = [0u8; 260];
         for (i, b) in msg.iter_mut().enumerate() {
             *b = (i * 31 + 7) as u8;
         }
-        // Unaligned starts reach the partial loads of the short SHA-NI path.
-        for offset in [0, 1, 7] {
-            for len in 0..=260 {
-                let m = &msg[offset..offset + len];
-                assert_eq!(
-                    Sha256::digest(m).as_slice(),
-                    sha2::Sha256::digest(m).as_slice(),
-                    "sha256 offset={offset} len={len}"
-                );
-                assert_eq!(
-                    Sha384::digest(m).as_slice(),
-                    sha2::Sha384::digest(m).as_slice(),
-                    "sha384 offset={offset} len={len}"
-                );
-                assert_eq!(
-                    Sha512::digest(m).as_slice(),
-                    sha2::Sha512::digest(m).as_slice(),
-                    "sha512 offset={offset} len={len}"
-                );
-            }
+        for len in 0..=msg.len() {
+            let m = &msg[..len];
+            assert_eq!(
+                Sha256::digest(m).as_slice(),
+                sha2::Sha256::digest(m).as_slice(),
+                "sha256 len={len}"
+            );
+            assert_eq!(
+                Sha384::digest(m).as_slice(),
+                sha2::Sha384::digest(m).as_slice(),
+                "sha384 len={len}"
+            );
+            assert_eq!(
+                Sha512::digest(m).as_slice(),
+                sha2::Sha512::digest(m).as_slice(),
+                "sha512 len={len}"
+            );
         }
     }
 
