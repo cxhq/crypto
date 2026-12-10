@@ -67,22 +67,85 @@ pub(super) unsafe fn digest_short(data: &[u8]) -> [u8; 32] {
                 block[BLOCK - 8..].copy_from_slice(&256u64.to_be_bytes());
                 blocks::<false>(&mut state, &block);
             }
-            len if len > BLOCK => {
-                // A fixed-width first copy avoids a load stall in the first rounds.
-                let mut both = [0; 2 * BLOCK];
-                both[..BLOCK].copy_from_slice(&data[..BLOCK]);
-                both[BLOCK..len].copy_from_slice(&data[BLOCK..]);
-                both[len] = 0x80;
-                both[2 * BLOCK - 8..].copy_from_slice(&((len as u64) * 8).to_be_bytes());
-                blocks::<false>(&mut state, &both);
-            }
-            len => {
-                let mut block = [0; 2 * BLOCK];
-                blocks::<false>(&mut state, super::pad(&mut block, data, len));
+            _ => {
+                let (lanes, count) = padded_lanes(data);
+                let bytes = core::slice::from_raw_parts(lanes.as_ptr().cast::<u8>(), count * BLOCK);
+                blocks::<false>(&mut state, bytes);
             }
         }
     }
     super::output(state)
+}
+
+/// The padded message as 16-byte lanes, for `data.len() < 2 * BLOCK - 8`.
+///
+/// Each lane comes from fixed-width loads combined in registers and is stored whole, so
+/// the block loads forward from single stores. A variable-length copy into a stack block
+/// makes them wait for the stores to retire, which also serializes consecutive digests.
+///
+/// # Safety
+/// The CPU must support SSE2.
+#[inline(always)]
+unsafe fn padded_lanes(data: &[u8]) -> ([__m128i; 8], usize) {
+    let len = data.len();
+    let lanes_used = if len < BLOCK - 8 { 4 } else { 8 };
+    // SAFETY: every load lies within `data`; SSE2 is enabled by the caller.
+    unsafe {
+        let mut lanes = [_mm_setzero_si128(); 8];
+        for (i, lane) in lanes.iter_mut().enumerate() {
+            let start = 16 * i;
+            if start < len {
+                let n = (len - start).min(16);
+                let source = data.as_ptr().add(start);
+                *lane = if n == 16 {
+                    _mm_loadu_si128(source.cast())
+                } else {
+                    partial(source, n)
+                };
+            }
+        }
+        lanes[len / 16] = _mm_or_si128(lanes[len / 16], from_u128(0x80 << (8 * (len % 16))));
+        let bits = (len as u64) * 8;
+        let last = lanes_used - 1;
+        lanes[last] = _mm_or_si128(lanes[last], _mm_set_epi64x(bits.swap_bytes() as i64, 0));
+        (lanes, lanes_used / 4)
+    }
+}
+
+/// `n < 16` bytes at `source` in the low bytes of a vector, from two overlapping reads.
+///
+/// # Safety
+/// `source` must be valid for `n` bytes and the CPU must support SSE2.
+#[inline(always)]
+unsafe fn partial(source: *const u8, n: usize) -> __m128i {
+    // SAFETY: each read covers bytes 0..w or n-w..n with w <= n.
+    let value: u128 = unsafe {
+        if n >= 8 {
+            let low = source.cast::<u64>().read_unaligned();
+            let high = source.add(n - 8).cast::<u64>().read_unaligned();
+            u128::from(low) | u128::from(high) << (8 * (n - 8))
+        } else if n >= 4 {
+            let low = source.cast::<u32>().read_unaligned();
+            let high = source.add(n - 4).cast::<u32>().read_unaligned();
+            u128::from(low) | u128::from(high) << (8 * (n - 4))
+        } else if n >= 2 {
+            let low = source.cast::<u16>().read_unaligned();
+            let high = source.add(n - 2).cast::<u16>().read_unaligned();
+            u128::from(low) | u128::from(high) << (8 * (n - 2))
+        } else {
+            u128::from(*source)
+        }
+    };
+    // SAFETY: SSE2 is enabled by the caller.
+    unsafe { from_u128(value) }
+}
+
+/// # Safety
+/// The CPU must support SSE2.
+#[inline(always)]
+unsafe fn from_u128(value: u128) -> __m128i {
+    // SAFETY: SSE2 is enabled by the caller.
+    unsafe { _mm_set_epi64x((value >> 64) as i64, value as i64) }
 }
 
 // Expanded W + K for the padding block following a 64-byte message.

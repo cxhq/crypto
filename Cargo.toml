@@ -19,7 +19,7 @@ license = "Apache-2.0"
 edition = "2021"
 
 [workspace.dependencies]
-cx-sha2 = { path = "primitives/cx-sha2", version = "=1.0.0-rc.2", default-features = false }
+cx-sha2 = { path = "primitives/cx-sha2", version = "=1.0.0-rc.3", default-features = false }
 
 [profile.release]
 opt-level = 3

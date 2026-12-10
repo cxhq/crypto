@@ -366,11 +366,16 @@ pub(super) unsafe fn compress<'a>(h: &mut [u32; 8], input: &'a [u8]) -> &'a [u8]
     // SAFETY: each group supplies four blocks. Prime keys all 64 rows.
     // The pipeline keys the first 48 as it goes, leaving the last 16 here.
     unsafe {
-        let new = || Schedule {
+        // Literals, not a constructor: a returned Schedule was copied into place.
+        let keys = *K.0.first_chunk().unwrap();
+        let mut a = Schedule {
             rows: [MaybeUninit::uninit(); 64],
-            keys: *K.0.first_chunk().unwrap(),
+            keys,
         };
-        let (mut a, mut b) = (new(), new());
+        let mut b = Schedule {
+            rows: [MaybeUninit::uninit(); 64],
+            keys,
+        };
         let (mut current, mut next) = (&mut a, &mut b);
         prime(first, current);
         for group in &mut groups {
