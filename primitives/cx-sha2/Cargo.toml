@@ -1,6 +1,6 @@
 [package]
 name = "cx-sha2"
-version = "1.0.0-rc.4"
+version = "1.0.0-rc.5"
 authors.workspace = true
 homepage.workspace = true
 repository.workspace = true
@@ -16,6 +16,9 @@ categories = ["cryptography", "no-std"]
 [package.metadata.docs.rs]
 all-features = true
 
+[dependencies]
+cx-erase = { workspace = true, optional = true }
+
 [dev-dependencies]
 # Differential test oracle.
 sha2 = { version = "0.10", default-features = false }
@@ -25,3 +28,4 @@ sha2 = { version = "0.10", default-features = false }
 [features]
 default = ["std"]
 std = []
+erase = ["dep:cx-erase"]

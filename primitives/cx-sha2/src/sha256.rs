@@ -27,6 +27,17 @@ pub(crate) struct State256 {
     total: u64,
 }
 
+#[cfg(feature = "erase")]
+impl Drop for State256 {
+    fn drop(&mut self) {
+        use cx_erase::Erase;
+        self.h.erase();
+        self.buf.erase();
+        self.buflen.erase();
+        self.total.erase();
+    }
+}
+
 impl State256 {
     #[inline]
     pub(crate) fn new() -> Self {
@@ -57,7 +68,7 @@ impl State256 {
     /// Finalize a block-aligned midstate after at most 55 segmented bytes.
     #[inline]
     pub(crate) fn finalize_midstate_parts(
-        mut h: [u32; 8],
+        midstate: &[u32; 8],
         total: u64,
         parts: &[&[u8]],
     ) -> Option<[u8; 32]> {
@@ -68,6 +79,7 @@ impl State256 {
             return None;
         }
 
+        let mut h = *midstate;
         let mut block = [0u8; BLOCK];
         let mut offset = 0;
         for part in parts {
@@ -79,7 +91,14 @@ impl State256 {
         block[BLOCK - 8..].copy_from_slice(&bytes.wrapping_mul(8).to_be_bytes());
         compress(&mut h, &block);
 
-        Some(output(h))
+        let digest = output(h);
+        #[cfg(feature = "erase")]
+        {
+            use cx_erase::Erase;
+            block.erase();
+            h.erase();
+        }
+        Some(digest)
     }
 
     #[inline]
@@ -91,7 +110,7 @@ impl State256 {
         }
 
         #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
-        if !x86::detected() && avx2::detected() {
+        if !cfg!(feature = "erase") && !x86::detected() && avx2::detected() {
             // SAFETY: detection established AVX2 and BMI2.
             return output(unsafe { avx2::digest(data) });
         }
@@ -100,7 +119,14 @@ impl State256 {
         let (blocks, tail) = data.split_at(data.len() / BLOCK * BLOCK);
         let mut padding = [0; 2 * BLOCK];
         compress_both(&mut h, blocks, pad(&mut padding, tail, data.len()));
-        output(h)
+        let digest = output(h);
+        #[cfg(feature = "erase")]
+        {
+            use cx_erase::Erase;
+            padding.erase();
+            h.erase();
+        }
+        digest
     }
 
     #[inline]
@@ -117,8 +143,9 @@ impl State256 {
             if self.buflen < BLOCK {
                 return;
             }
-            let block = self.buf;
-            compress(&mut self.h, &block);
+            compress(&mut self.h, &self.buf);
+            #[cfg(feature = "erase")]
+            cx_erase::Erase::erase(&mut self.buf);
             self.buflen = 0;
         }
 
@@ -144,14 +171,12 @@ impl State256 {
         // If the 8-byte length won't fit, flush this block zero-padded first.
         if self.buflen > BLOCK - 8 {
             self.buf[self.buflen..].fill(0);
-            let block = self.buf;
-            compress(&mut self.h, &block);
+            compress(&mut self.h, &self.buf);
             self.buflen = 0;
         }
         self.buf[self.buflen..BLOCK - 8].fill(0);
         self.buf[BLOCK - 8..].copy_from_slice(&(bitlen as u64).to_be_bytes());
-        let block = self.buf;
-        compress(&mut self.h, &block);
+        compress(&mut self.h, &self.buf);
 
         output(self.h)
     }
@@ -259,6 +284,8 @@ mod tests {
         state.buflen = BLOCK - 1;
         state.buf.fill(0x5a);
         state.update(&[0x5a]);
+        #[cfg(feature = "erase")]
+        assert_eq!(state.buf, [0; BLOCK]);
 
         let mut expected = H256;
         compress_soft(&mut expected, &[0x5a; BLOCK]);

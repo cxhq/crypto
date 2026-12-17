@@ -1,0 +1,22 @@
+[package]
+name = "cx-erase-derive"
+version.workspace = true
+authors.workspace = true
+homepage.workspace = true
+repository.workspace = true
+license.workspace = true
+edition.workspace = true
+rust-version = "1.71"
+description = "Derive Erase for structs and enums with cx-erase."
+keywords = ["erase", "zeroization", "derive", "no-std"]
+categories = ["development-tools::procedural-macro-helpers", "cryptography"]
+documentation = "https://docs.rs/cx-erase-derive"
+
+[lib]
+proc-macro = true
+
+[dependencies]
+proc-macro2.workspace = true
+quote.workspace = true
+syn = { workspace = true, features = ["visit"] }
+toml.workspace = true

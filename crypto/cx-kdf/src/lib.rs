@@ -1,4 +1,7 @@
 //! HMAC-SHA256 (RFC 2104) and HKDF-SHA256 (RFC 5869).
+//!
+//! The optional `erase` feature wipes key buffers, keyed hash states and
+//! intermediate keys on drop. The caller owns the inputs and outputs.
 
 #![cfg_attr(not(feature = "std"), no_std)]
 
@@ -7,6 +10,18 @@ use cx_sha2::{Sha256, Sha256Midstate};
 const B: usize = 64; // SHA-256 block size
 const HLEN: usize = 32;
 const MAX_OUTPUT_LEN: usize = 255 * HLEN;
+
+#[cfg(feature = "erase")]
+#[inline]
+fn secret<const N: usize>(bytes: [u8; N]) -> cx_erase::Erasing<[u8; N]> {
+    cx_erase::Erasing::new(bytes)
+}
+
+#[cfg(not(feature = "erase"))]
+#[inline]
+fn secret<const N: usize>(bytes: [u8; N]) -> [u8; N] {
+    bytes
+}
 
 /// An HKDF PRK or output buffer has an invalid length.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -24,23 +39,23 @@ struct HmacSha256 {
 
 impl HmacSha256 {
     fn new(key: &[u8]) -> Self {
-        let mut k = [0u8; B];
+        let mut k = secret([0u8; B]);
         if key.len() > B {
-            k[..HLEN].copy_from_slice(&Sha256::digest(key));
+            k[..HLEN].copy_from_slice(&secret(Sha256::digest(key))[..]);
         } else {
             k[..key.len()].copy_from_slice(key);
         }
-        let mut ipad = [0x36u8; B];
-        let mut opad = [0x5cu8; B];
+        let mut ipad = secret([0x36u8; B]);
+        let mut opad = secret([0x5cu8; B]);
         for i in 0..B {
             ipad[i] ^= k[i];
             opad[i] ^= k[i];
         }
 
         let mut inner = Sha256::new();
-        inner.update(&ipad);
+        inner.update(&ipad[..]);
         let mut outer = Sha256::new();
-        outer.update(&opad);
+        outer.update(&opad[..]);
         Self {
             inner: inner.midstate().unwrap(),
             outer: outer.midstate().unwrap(),
@@ -54,7 +69,7 @@ impl HmacSha256 {
         if let Some(inner_hash) = self.inner.finalize_short_parts(parts) {
             return self
                 .outer
-                .finalize_short_parts(&[&inner_hash])
+                .finalize_short_parts(&[&secret(inner_hash)[..]])
                 .expect("SHA-256 digest plus padding fits one block");
         }
 
@@ -62,10 +77,10 @@ impl HmacSha256 {
         for part in parts {
             inner.update(part);
         }
-        let inner_hash = inner.finalize();
+        let inner_hash = secret(inner.finalize());
 
         let mut outer = self.outer.hasher();
-        outer.update(&inner_hash);
+        outer.update(&inner_hash[..]);
         outer.finalize()
     }
 }
@@ -94,16 +109,16 @@ pub fn hkdf_expand(prk: &[u8], info: &[u8], out: &mut [u8]) -> Result<(), Invali
         return Err(InvalidLength);
     }
     let hmac = HmacSha256::new(prk);
-    let mut t: [u8; HLEN] = [0; HLEN];
+    let mut t = secret([0; HLEN]);
 
     for (block_index, block) in out.chunks_mut(HLEN).enumerate() {
         let counter = [(block_index + 1) as u8];
-        t = if block_index == 0 {
+        t = secret(if block_index == 0 {
             // RFC 5869 defines T(0) as the empty string.
             hmac.mac(&[info, &counter])
         } else {
-            hmac.mac(&[&t, info, &counter])
-        };
+            hmac.mac(&[&t[..], info, &counter])
+        });
         block.copy_from_slice(&t[..block.len()]);
     }
     Ok(())
@@ -115,7 +130,11 @@ pub fn hkdf_expand(prk: &[u8], info: &[u8], out: &mut [u8]) -> Result<(), Invali
 ///
 /// Returns [`InvalidLength`] if `out` exceeds 8,160 bytes.
 pub fn hkdf(salt: &[u8], ikm: &[u8], info: &[u8], out: &mut [u8]) -> Result<(), InvalidLength> {
-    hkdf_expand(&hkdf_extract(salt, ikm), info, out)
+    if out.len() > MAX_OUTPUT_LEN {
+        return Err(InvalidLength);
+    }
+    let prk = secret(hkdf_extract(salt, ikm));
+    hkdf_expand(&prk[..], info, out)
 }
 
 #[cfg(test)]

@@ -1,7 +1,7 @@
 # cx-sha3
 
 SHA3-256, SHA3-512, SHAKE128, and SHAKE256 from [FIPS 202].
-Supports `no_std` with zero runtime dependencies.
+The default build uses `std` and has no external runtime dependencies.
 
 ## Usage
 
@@ -17,10 +17,19 @@ Shake128::digest_xof(b"abc", &mut out);
 
 ## Features
 
-The default `std` feature detects Arm SHA-3 on little-endian AArch64 with 64-bit pointers
-and BMI1/BMI2 on x86-64. Other CPUs use the portable permutation. For `no_std`, disable default
-features. Targets built with `-C target-feature=+sha3` (64-bit little-endian AArch64 with NEON) or
-`-C target-feature=+bmi1,+bmi2` (x86-64) select those instructions at compile time.
+Enable `erase` to wipe the sponge on drop. Temporary copies may remain.
+
+The default `std` feature selects a backend at run time. Disable default features
+for `no_std` and use `-C target-feature` to enable acceleration at compile time.
+
+| Target | Target features |
+| --- | --- |
+| Little-endian AArch64 with 64-bit pointers and NEON | `+sha3` |
+| x86-64 | `+bmi1,+bmi2`, `+avx2,+bmi1`, or `+avx2,+avx512f,+avx512vl` (Rust 1.89+ for AVX-512) |
+
+The `thumbv7m-*`, `thumbv7em-*`, and `thumbv8m.main-*` targets use a Thumb-2
+kernel. Its assembly uses 488 bytes of stack outside compiler stack reports.
+Debugger backtraces may stop inside the kernel.
 
 ## License
 

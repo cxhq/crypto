@@ -4,6 +4,13 @@ Cryptographic libraries in `no_std` Rust.
 
 ## Crate overview
 
+### [`core/`](core)
+
+| Crate | Description |
+|---|---|
+| [`cx-erase`](core/cx-erase) | Erase secrets explicitly or on drop. |
+| [`cx-erase-derive`](core/cx-erase-derive) | Implements `#[derive(Erase)]`. |
+
 ### [`primitives/`](primitives)
 
 | Crate | Description |

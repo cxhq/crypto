@@ -2,9 +2,9 @@
 //!
 //! SHA256H and SHA256H2 set the speed: each reads the other's result through a
 //! five-cycle operand, so four rounds take five cycles on Apple M4 and Qualcomm Oryon.
-//! Oryon issues SHA256SU0 and SHA256SU1 on the one pipe the rounds need, so sigma0 of
-//! the message schedule runs on the NEON pipes: 6% faster there and as fast on Apple
-//! cores. The instruction order is measured, not derived.
+//! On macOS (M4) SHA256SU0 keeps the P-core clock higher in bulk hashing. Elsewhere NEON
+//! computes sigma0: Oryon issues SHA256SU0 on the rounds' pipe (NEON is 6% faster there),
+//! and the A17 Pro showed no bulk gain and lost at one-block messages.
 
 use super::{BLOCK, K256};
 use core::arch::aarch64::{vld1q_u32, vst1q_u32};
@@ -22,6 +22,28 @@ pub(crate) fn detected() -> bool {
     {
         false
     }
+}
+
+#[cfg(target_os = "macos")]
+macro_rules! sigma0 {
+    () => {
+        r"sha256su0 \w\().4s, \next\().4s"
+    };
+}
+
+#[cfg(not(target_os = "macos"))]
+macro_rules! sigma0 {
+    () => {
+        r"ext v24.16b, \w\().16b, \next\().16b, #4
+          ushr v25.4s, v24.4s, #7
+          sli v25.4s, v24.4s, #25
+          ushr v26.4s, v24.4s, #18
+          sli v26.4s, v24.4s, #14
+          ushr v24.4s, v24.4s, #3
+          eor v25.16b, v25.16b, v26.16b
+          eor v25.16b, v25.16b, v24.16b
+          add \w\().4s, \w\().4s, v25.4s"
+    };
 }
 
 /// Compress the whole blocks of `first` and then of `second` in one call.
@@ -53,17 +75,8 @@ pub(crate) unsafe fn compress(state: &mut [u32; 8], first: &[u8], second: &[u8])
             r"    sha256h q0, q1, \wk\().4s",
             r"    sha256h2 q1, q2, \wk\().4s",
             ".endm",
-            // SHA256SU0 on the NEON pipes: add sigma0 of the next four words to \w.
             ".macro cx_sigma0 w, next",
-            r"    ext v24.16b, \w\().16b, \next\().16b, #4",
-            "    ushr v25.4s, v24.4s, #7",
-            "    sli v25.4s, v24.4s, #25",
-            "    ushr v26.4s, v24.4s, #18",
-            "    sli v26.4s, v24.4s, #14",
-            "    ushr v24.4s, v24.4s, #3",
-            "    eor v25.16b, v25.16b, v26.16b",
-            "    eor v25.16b, v25.16b, v24.16b",
-            r"    add \w\().4s, \w\().4s, v25.4s",
+            sigma0!(),
             ".endm",
             // The loop's speed depends on its alignment.
             ".p2align 6",

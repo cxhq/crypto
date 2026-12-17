@@ -6,6 +6,9 @@
 //! pair so the block boundary adds nothing to that chain. The instruction order is
 //! measured, not derived.
 
+#[cfg(all(feature = "std", target_os = "linux"))]
+mod neoverse;
+
 use super::{BLOCK, K512};
 use core::arch::aarch64::{vld1q_u64, vst1q_u64};
 
@@ -39,6 +42,11 @@ pub(crate) unsafe fn compress(state: &mut [u64; 8], first: &[u8], second: &[u8])
     let blocks = first.len() / BLOCK;
     if blocks == 0 {
         return;
+    }
+    #[cfg(all(feature = "std", target_os = "linux"))]
+    if neoverse::detected() {
+        // SAFETY: the caller checked the CPU features and first has a whole block.
+        return unsafe { neoverse::compress(state, first, second) };
     }
     // SAFETY: the loop reads the whole blocks of both spans and the round constants. The
     // state passes in registers, so the compiler loads and stores it as the target's

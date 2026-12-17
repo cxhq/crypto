@@ -13,7 +13,8 @@
 //! accept messages shorter than 2¹²⁵ bytes (FIPS 180-4 §5.1). Longer input is
 //! not rejected: the length in the padding wraps.
 //!
-//! This crate does not erase memory after use.
+//! The optional `erase` feature wipes buffered input, chaining values and
+//! midstates on drop. It cannot cover registers or temporary copies.
 //!
 //! ```
 //! use cx_sha2::Sha256;
@@ -49,6 +50,15 @@ pub struct Sha256Midstate {
     total: u64,
 }
 
+#[cfg(feature = "erase")]
+impl Drop for Sha256Midstate {
+    fn drop(&mut self) {
+        use cx_erase::Erase;
+        self.h.erase();
+        self.total.erase();
+    }
+}
+
 impl Sha256Midstate {
     /// Resume ordinary streaming from this block boundary.
     #[inline]
@@ -61,7 +71,7 @@ impl Sha256Midstate {
     /// Hash a segmented suffix. Returns `None` if its total length exceeds 55 bytes.
     #[inline]
     pub fn finalize_short_parts(&self, parts: &[&[u8]]) -> Option<[u8; 32]> {
-        State256::finalize_midstate_parts(self.h, self.total, parts)
+        State256::finalize_midstate_parts(&self.h, self.total, parts)
     }
 }
 

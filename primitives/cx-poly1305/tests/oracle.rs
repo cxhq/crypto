@@ -18,7 +18,8 @@ fn fill(bytes: &mut [u8], state: &mut u64) {
 fn matches_oracle_with_arbitrary_chunking() {
     let mut random = 0;
     let lengths = (0..=256).chain([
-        511, 512, 513, 1023, 1024, 1025, 4095, 4096, 4097, 65535, 65536, 65537,
+        511, 512, 513, 1023, 1024, 1025, 4095, 4096, 4097, 6143, 6144, 6145, 8191, 8192, 8193,
+        65535, 65536, 65537,
     ]);
 
     for len in lengths {
@@ -76,4 +77,26 @@ fn buffered_prefix_and_large_updates() {
     mac.update(&message[2063..]);
     assert_eq!(mac.finalize(), expected);
     assert_eq!(poly1305(&key, message), expected);
+}
+
+#[test]
+fn bulk_updates_across_batch_boundaries() {
+    let mut random = 0xc346_9017;
+    let mut data = vec![0xff; 12424];
+    for key in [
+        [0xff; 32],
+        core::array::from_fn(|_| next(&mut random) as u8),
+    ] {
+        for size in [384, 3072, 6144, 8192, 12288] {
+            for len in [size - 1, size, size + 1, size + 64] {
+                let input = &data[1..17 + len];
+                let expected: [u8; 16] = Oracle::new((&key).into()).compute_unpadded(input).into();
+                let mut mac = Poly1305::new(&key);
+                mac.update(&input[..16]);
+                mac.update(&input[16..]);
+                assert_eq!(mac.finalize(), expected);
+            }
+        }
+        fill(&mut data, &mut random);
+    }
 }

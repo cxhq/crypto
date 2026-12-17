@@ -18,10 +18,10 @@ hkdf(b"salt", b"input key material", b"context", &mut okm).unwrap();
 Use `hkdf_extract` and `hkdf_expand` to run the two steps separately.
 Expand requires a PRK of at least 32 bytes. HKDF supports up to 8,160 output bytes.
 
-Intermediate keys and state are not zeroized on drop.
-
 ## Features
 
+- **`erase`** wipes internal key buffers, keyed SHA-256 states and intermediate
+  keys on drop. The caller owns the inputs and outputs. Temporary copies may remain.
 - **`std`** enables runtime CPU detection for SHA-256.
 
 ## License

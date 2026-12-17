@@ -1,0 +1,24 @@
+[package]
+name = "cx-erase"
+version.workspace = true
+authors.workspace = true
+homepage.workspace = true
+repository.workspace = true
+license.workspace = true
+edition.workspace = true
+rust-version = "1.65"
+description = "Explicit and drop-based erasure of secrets in no_std Rust."
+keywords = ["erase", "zeroization", "secrets", "no-std"]
+categories = ["cryptography", "no-std"]
+documentation = "https://docs.rs/cx-erase"
+
+[package.metadata.docs.rs]
+all-features = true
+
+[dependencies]
+cx-erase-derive = { workspace = true, optional = true }
+
+[features]
+default = []
+alloc = []
+derive = ["dep:cx-erase-derive"]

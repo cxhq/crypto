@@ -29,6 +29,17 @@ pub(crate) struct State512 {
     total: u128,
 }
 
+#[cfg(feature = "erase")]
+impl Drop for State512 {
+    fn drop(&mut self) {
+        use cx_erase::Erase;
+        self.h.erase();
+        self.buf.erase();
+        self.buflen.erase();
+        self.total.erase();
+    }
+}
+
 impl State512 {
     #[inline]
     pub(crate) fn new(iv: [u64; 8]) -> Self {
@@ -43,7 +54,7 @@ impl State512 {
     #[inline]
     pub(crate) fn digest(mut h: [u64; 8], data: &[u8]) -> [u8; 64] {
         #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
-        if avx2::detected() {
+        if !cfg!(feature = "erase") && avx2::detected() {
             // SAFETY: detection established AVX2 and BMI2.
             return output(unsafe { avx2::digest(h, data) });
         }
@@ -59,7 +70,14 @@ impl State512 {
         let bits = (data.len() as u128).wrapping_mul(8);
         padding[padded - 16..padded].copy_from_slice(&bits.to_be_bytes());
         compress_both(&mut h, blocks, &padding[..padded]);
-        output(h)
+        let digest = output(h);
+        #[cfg(feature = "erase")]
+        {
+            use cx_erase::Erase;
+            padding.erase();
+            h.erase();
+        }
+        digest
     }
 
     #[inline]
@@ -76,6 +94,8 @@ impl State512 {
                 return;
             }
             compress(&mut self.h, &self.buf);
+            #[cfg(feature = "erase")]
+            cx_erase::Erase::erase(&mut self.buf);
             self.buflen = 0;
         }
 
@@ -232,6 +252,8 @@ mod tests {
         state.buflen = BLOCK - 1;
         state.buf.fill(0x5a);
         state.update(&[0x5a]);
+        #[cfg(feature = "erase")]
+        assert_eq!(state.buf, [0; BLOCK]);
 
         let mut expected = H512;
         compress_soft(&mut expected, &[0x5a; BLOCK]);

@@ -8,6 +8,8 @@
 //! The framed input, including the tag and all length fields, must be shorter than
 //! 2⁶¹ bytes. The digest inherits SHA-256's length-extension property. For message
 //! authentication, use a MAC.
+//!
+//! Enable `erase` to wipe the underlying SHA-256 state on drop.
 
 #![cfg_attr(not(feature = "std"), no_std)]
 
@@ -35,7 +37,7 @@ impl Transcript {
         self.append(&x.to_le_bytes());
     }
 
-    /// The digest: 32 bytes, usable as a label, session id, or PRG seed.
+    /// Returns the 32-byte transcript digest.
     pub fn finalize(self) -> [u8; 32] {
         self.0.finalize()
     }

@@ -4,6 +4,8 @@
 [workspace]
 resolver = "2"
 members = [
+    "core/cx-erase-derive",
+    "core/cx-erase",
     "primitives/cx-sha2",
     "primitives/cx-sha3",
     "primitives/cx-poly1305",
@@ -12,6 +14,7 @@ members = [
 ]
 
 [workspace.package]
+version = "0.1.0"
 authors = ["cryptax"]
 homepage = "https://cryptax.com"
 repository = "https://github.com/cxhq/crypto"
@@ -19,7 +22,13 @@ license = "Apache-2.0"
 edition = "2021"
 
 [workspace.dependencies]
-cx-sha2 = { path = "primitives/cx-sha2", version = "=1.0.0-rc.4", default-features = false }
+cx-erase = { path = "core/cx-erase", version = "0.1.0", default-features = false }
+cx-erase-derive = { path = "core/cx-erase-derive", version = "0.1.0" }
+cx-sha2 = { path = "primitives/cx-sha2", version = "=1.0.0-rc.5", default-features = false }
+proc-macro2 = "1.0"
+quote = "1.0"
+syn = "2.0.85"
+toml = "0.5.11"
 
 [profile.release]
 opt-level = 3

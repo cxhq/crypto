@@ -3,7 +3,7 @@ use core::arch::x86::*;
 #[cfg(target_arch = "x86_64")]
 use core::arch::x86_64::*;
 
-use crate::vector::{join, powers, split, MASK};
+use crate::vector::{join, powers4, split, MASK};
 
 pub(crate) const BLOCK_BYTES: usize = 64;
 
@@ -24,8 +24,13 @@ type Lanes = [__m256i; 5];
 #[target_feature(enable = "avx2")]
 #[inline]
 unsafe fn message(ptr: *const u8, mask: __m256i, high_bit: __m256i) -> Lanes {
-    let a = _mm256_loadu_si256(ptr.cast());
-    let b = _mm256_loadu_si256(ptr.add(32).cast());
+    // SAFETY: the caller supplies a full 64-byte group, with no alignment requirement.
+    let (a, b) = unsafe {
+        (
+            _mm256_loadu_si256(ptr.cast()),
+            _mm256_loadu_si256(ptr.add(32).cast()),
+        )
+    };
     // Each unpack interleaves the two inputs separately in each 128-bit half.
     // The resulting block order is 0, 2, 1, 3.
     let lo = _mm256_unpacklo_epi64(a, b);
@@ -61,6 +66,7 @@ fn mul(a: __m256i, b: __m256i) -> __m256i {
     // Keep this a single low-dword multiply even when LLVM cannot infer
     // the upper dword is zero at the head of the multiplication loop.
     let product;
+    // SAFETY: AVX2 is enabled and all operands are registers.
     unsafe {
         core::arch::asm!(
             "vpmuludq {product}, {a}, {b}",
@@ -75,7 +81,7 @@ fn mul(a: __m256i, b: __m256i) -> __m256i {
 
 #[target_feature(enable = "avx2")]
 #[inline]
-fn multiply(a: Lanes, r: Lanes, s: [__m256i; 4], mask: __m256i) -> Lanes {
+fn columns(a: Lanes, r: Lanes, s: [__m256i; 4]) -> Lanes {
     let [a0, a1, a2, a3, a4] = a;
     let [r0, r1, r2, r3, r4] = r;
     let [s1, s2, s3, s4] = s;
@@ -101,9 +107,14 @@ fn multiply(a: Lanes, r: Lanes, s: [__m256i; 4], mask: __m256i) -> Lanes {
     let d3 = sum!(r3, r2, r1, r0, s4);
     let d4 = sum!(r4, r3, r2, r1, r0);
 
-    // Start carries at d0 and d3 so the two chains overlap. The folded
-    // carry into d0 is below 220B. The final additions into d1 and d4
-    // leave those limbs below B + 256, ready for another message group.
+    [d0, d1, d2, d3, d4]
+}
+
+#[target_feature(enable = "avx2")]
+#[inline]
+fn reduce([d0, d1, d2, d3, d4]: Lanes, mask: __m256i) -> Lanes {
+    // At most (5B+256)*21B enters each column for B=2^26, or (5B+256)*5B
+    // in column four. The split carry chains leave each output below B+256.
     let d1 = _mm256_add_epi64(d1, _mm256_srli_epi64::<26>(d0));
     let d4 = _mm256_add_epi64(d4, _mm256_srli_epi64::<26>(d3));
     let d2 = _mm256_add_epi64(d2, _mm256_srli_epi64::<26>(d1));
@@ -130,6 +141,7 @@ fn horizontal_sum(x: __m256i) -> u64 {
     let x = _mm_add_epi64(x, _mm_srli_si128::<8>(x));
     // Extract by storing the low 64 bits, including on 32-bit x86.
     let mut lo = 0u64;
+    // SAFETY: lo supplies the eight writable bytes of the low lane.
     unsafe { _mm_storel_epi64((&mut lo as *mut u64).cast(), x) };
     lo
 }
@@ -290,54 +302,85 @@ unsafe fn groups(acc: &mut Lanes, factors: &Factors, data: *const u8, count: usi
 /// multiplier, and an accumulator below 2^130.
 #[target_feature(enable = "avx2")]
 pub(crate) unsafe fn full_blocks(h: &mut [u64; 3], r: [u64; 2], bytes: &[u8]) {
-    debug_assert!(!bytes.is_empty() && bytes.len().is_multiple_of(BLOCK_BYTES));
-    let powers = powers::<4>(r);
-    let mask = _mm256_set1_epi64x(MASK as i64);
-    let high_bit = _mm256_set1_epi64x(1 << 24);
+    // SAFETY: AVX2 is enabled. The first, batched and trailing reads each cover whole groups.
+    unsafe {
+        debug_assert!(!bytes.is_empty() && bytes.len().is_multiple_of(BLOCK_BYTES));
+        let powers = powers4(r);
+        let mask = _mm256_set1_epi64x(MASK as i64);
+        let high_bit = _mm256_set1_epi64x(1 << 24);
 
-    let mut ptr = bytes.as_ptr();
-    let end = ptr.add(bytes.len());
-    let mut acc = message(ptr, mask, high_bit);
-    let initial = split(*h);
-    for i in 0..5 {
-        acc[i] = _mm256_add_epi64(acc[i], _mm256_set_epi64x(0, 0, 0, initial[i] as i64));
-    }
-    ptr = ptr.add(BLOCK_BYTES);
-
-    if ptr != end {
-        let r = powers[3].map(|x| _mm256_set1_epi64x(x as i64));
-        let s = folded(r);
-        #[cfg(all(target_arch = "x86_64", target_pointer_width = "64"))]
-        {
-            let factors = Factors {
-                r,
-                folded: s,
-                mask,
-                high_bit,
-            };
-            // SAFETY: AVX2 is enabled and at least one full group follows the first.
-            unsafe { groups(&mut acc, &factors, ptr, bytes.len() / BLOCK_BYTES - 1) };
+        let mut ptr = bytes.as_ptr();
+        let end = ptr.add(bytes.len());
+        let mut acc = message(ptr, mask, high_bit);
+        let initial = split(*h);
+        for i in 0..5 {
+            acc[i] = _mm256_add_epi64(acc[i], _mm256_set_epi64x(0, 0, 0, initial[i] as i64));
         }
-        #[cfg(not(all(target_arch = "x86_64", target_pointer_width = "64")))]
-        loop {
-            let product = multiply(acc, r, s, mask);
-            let block = message(ptr, mask, high_bit);
-            acc = core::array::from_fn(|i| _mm256_add_epi64(product[i], block[i]));
-            ptr = ptr.add(BLOCK_BYTES);
-            if ptr == end {
-                break;
+        ptr = ptr.add(BLOCK_BYTES);
+
+        if ptr != end {
+            let r = powers[3].map(|x| _mm256_set1_epi64x(x as i64));
+            let s = folded(r);
+            #[cfg(all(target_arch = "x86_64", target_pointer_width = "64"))]
+            if bytes.len() >= 8192 {
+                let [_, r8, r12, r16] = crate::vector::strides::<4>(powers[3]);
+                let weights = |w: [u64; 5]| {
+                    let r = w.map(|x| _mm256_set1_epi64x(x as i64));
+                    (r, folded(r))
+                };
+                let (r8, s8) = weights(r8);
+                let (r12, s12) = weights(r12);
+                let (r16, s16) = weights(r16);
+                let groups = (bytes.len() / BLOCK_BYTES - 1) / 4;
+                for _ in 0..groups {
+                    // Advance sixteen blocks before carrying the five columns.
+                    let a = columns(acc, r16, s16);
+                    let b = columns(message(ptr, mask, high_bit), r12, s12);
+                    let c = columns(message(ptr.add(BLOCK_BYTES), mask, high_bit), r8, s8);
+                    let d = columns(message(ptr.add(2 * BLOCK_BYTES), mask, high_bit), r, s);
+                    let reduced = reduce(
+                        core::array::from_fn(|i| {
+                            _mm256_add_epi64(
+                                _mm256_add_epi64(a[i], b[i]),
+                                _mm256_add_epi64(c[i], d[i]),
+                            )
+                        }),
+                        mask,
+                    );
+                    let next = message(ptr.add(3 * BLOCK_BYTES), mask, high_bit);
+                    acc = core::array::from_fn(|i| _mm256_add_epi64(reduced[i], next[i]));
+                    ptr = ptr.add(4 * BLOCK_BYTES);
+                }
+            }
+            #[cfg(all(target_arch = "x86_64", target_pointer_width = "64"))]
+            if ptr != end {
+                let table = Factors {
+                    r,
+                    folded: s,
+                    mask,
+                    high_bit,
+                };
+                let remaining = end.offset_from(ptr) as usize / BLOCK_BYTES;
+                groups(&mut acc, &table, ptr, remaining);
+            }
+            #[cfg(not(all(target_arch = "x86_64", target_pointer_width = "64")))]
+            while ptr != end {
+                let product = reduce(columns(acc, r, s), mask);
+                let block = message(ptr, mask, high_bit);
+                acc = core::array::from_fn(|i| _mm256_add_epi64(product[i], block[i]));
+                ptr = ptr.add(BLOCK_BYTES);
             }
         }
-    }
 
-    let r = core::array::from_fn(|i| {
-        _mm256_set_epi64x(
-            powers[0][i] as i64,
-            powers[2][i] as i64,
-            powers[1][i] as i64,
-            powers[3][i] as i64,
-        )
-    });
-    let acc = multiply(acc, r, folded(r), mask);
-    *h = join(core::array::from_fn(|i| horizontal_sum(acc[i])));
+        let r = core::array::from_fn(|i| {
+            _mm256_set_epi64x(
+                powers[0][i] as i64,
+                powers[2][i] as i64,
+                powers[1][i] as i64,
+                powers[3][i] as i64,
+            )
+        });
+        let acc = columns(acc, r, folded(r));
+        *h = join(core::array::from_fn(|i| horizontal_sum(acc[i])));
+    }
 }

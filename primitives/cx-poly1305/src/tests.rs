@@ -2,14 +2,15 @@ use super::*;
 
 fn matches_scalar(group_size: usize, kernel: unsafe fn(&mut [u64; 3], [u64; 2], &[u8])) {
     #[repr(align(16))]
-    struct Aligned([u8; 8339]);
+    struct Aligned([u8; 131 * 128 + 19]);
 
     let key = core::array::from_fn(|i| (93 * i + 19) as u8);
     let data = Aligned(core::array::from_fn(|i| (i * 181 + i / 13) as u8));
 
     for offset in 0..4 {
         let (prefix, rest) = data.0[offset..].split_at(16);
-        for groups in [1, 2, 3, 5, 17, 31, 32, 33, 64, 65] {
+        // AVX2 starts batching at 128 groups. Cover every remainder after the first group.
+        for groups in [1, 2, 3, 5, 17, 31, 32, 33, 64, 65, 127, 128, 129, 130, 131] {
             let blocks = &rest[..groups * group_size];
             let mut mac = Poly1305::new(&key);
             mac.update(prefix);

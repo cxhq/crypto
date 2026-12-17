@@ -1,8 +1,19 @@
 #![cfg_attr(not(feature = "std"), no_std)]
 //! SHA3-256, SHA3-512, SHAKE128, and SHAKE256 from FIPS 202.
+//!
+//! The optional `erase` feature wipes the sponge on drop. It cannot cover
+//! registers, backend scratch space or temporary copies.
 
+// M-profile cores with Thumb-2 (thumbv7m, thumbv7em, thumbv8m.main, selected by build.rs)
+// keep the state bit-interleaved.
+#[cfg(any(test, cx_sha3_thumb2))]
+mod armv7m;
+#[cfg(not(cx_sha3_thumb2))]
 mod keccak;
 
+#[cfg(cx_sha3_thumb2)]
+use armv7m::Sponge;
+#[cfg(not(cx_sha3_thumb2))]
 use keccak::f1600;
 
 /// Domain-separation byte appended before the pad10*1 padding (FIPS 202 §B.2).
@@ -10,12 +21,23 @@ const DOMAIN_SHA3: u8 = 0x06;
 const DOMAIN_SHAKE: u8 = 0x1f;
 
 /// The first RATE bytes of the state hold the input and output lanes.
+#[cfg(not(cx_sha3_thumb2))]
 #[derive(Clone)]
 struct Sponge<const RATE: usize> {
     state: [u64; 25],
     pos: usize,
 }
 
+#[cfg(all(feature = "erase", not(cx_sha3_thumb2)))]
+impl<const RATE: usize> Drop for Sponge<RATE> {
+    fn drop(&mut self) {
+        use cx_erase::Erase;
+        self.state.erase();
+        self.pos.erase();
+    }
+}
+
+#[cfg(not(cx_sha3_thumb2))]
 impl<const RATE: usize> Sponge<RATE> {
     #[inline]
     fn new() -> Self {
@@ -39,6 +61,7 @@ impl<const RATE: usize> Sponge<RATE> {
         }
 
         let (blocks, tail) = data.split_at(data.len() / RATE * RATE);
+        // An empty slice requests a permutation from the x86 vector kernels.
         if !blocks.is_empty() {
             self.absorb_blocks(blocks);
         }
@@ -49,14 +72,22 @@ impl<const RATE: usize> Sponge<RATE> {
     #[inline]
     fn absorb_blocks(&mut self, blocks: &[u8]) {
         #[cfg(all(
+            target_arch = "x86_64",
+            target_pointer_width = "64",
+            any(feature = "std", target_feature = "avx2")
+        ))]
+        if keccak::absorb_blocks(&mut self.state, blocks, RATE) {
+            return;
+        }
+        #[cfg(all(
             target_arch = "aarch64",
             target_pointer_width = "64",
             target_endian = "little",
             target_feature = "neon"
         ))]
-        if keccak::armv8::detected() {
-            // SAFETY: NEON and SHA-3 are available. The caller split off complete RATE-byte blocks.
-            return unsafe { keccak::armv8::permute(&mut self.state, blocks, RATE) };
+        if !blocks.is_empty() {
+            keccak::aarch64::absorb_blocks(&mut self.state, blocks, RATE);
+            return;
         }
         for block in blocks.chunks_exact(RATE) {
             xor_bytes(&mut self.state, 0, block);
@@ -84,6 +115,7 @@ impl<const RATE: usize> Sponge<RATE> {
     }
 }
 
+#[cfg(not(cx_sha3_thumb2))]
 #[inline]
 fn xor_bytes(state: &mut [u64; 25], mut pos: usize, mut data: &[u8]) {
     while pos % 8 != 0 && !data.is_empty() {
@@ -144,6 +176,35 @@ macro_rules! fixed_hash {
             /// One-shot digest of `data`.
             #[inline]
             pub fn digest(data: &[u8]) -> [u8; $len] {
+                // The one-shot assembly kernels keep their own padded tails.
+                if cfg!(feature = "erase") {
+                    let mut h = Self::new();
+                    h.update(data);
+                    return h.finalize();
+                }
+                #[cfg(all(
+                    target_arch = "aarch64",
+                    target_pointer_width = "64",
+                    target_endian = "little",
+                    target_feature = "neon"
+                ))]
+                if keccak::armv8::detected() {
+                    let mut out = [0u8; $len];
+                    // SAFETY: NEON is enabled and detection established SHA-3 support.
+                    unsafe { keccak::armv8::digest(data, $rate, DOMAIN_SHA3, &mut out) };
+                    return out;
+                }
+                #[cfg(all(
+                    target_arch = "x86_64",
+                    target_pointer_width = "64",
+                    any(feature = "std", target_feature = "avx2")
+                ))]
+                {
+                    let mut out = [0u8; $len];
+                    if keccak::digest(data, $rate, DOMAIN_SHA3, &mut out) {
+                        return out;
+                    }
+                }
                 let mut h = Self::new();
                 h.update(data);
                 h.finalize()
@@ -191,6 +252,29 @@ macro_rules! xof {
             /// One-shot: squeeze `out.len()` bytes from `data`.
             #[inline]
             pub fn digest_xof(data: &[u8], out: &mut [u8]) {
+                if cfg!(feature = "erase") {
+                    let mut h = Self::new();
+                    h.update(data);
+                    return h.finalize_xof(out);
+                }
+                #[cfg(all(
+                    target_arch = "aarch64",
+                    target_pointer_width = "64",
+                    target_endian = "little",
+                    target_feature = "neon"
+                ))]
+                if matches!(out.len(), 32 | 64) && keccak::armv8::detected() {
+                    // SAFETY: NEON is enabled and detection established SHA-3 support.
+                    return unsafe { keccak::armv8::digest(data, $rate, DOMAIN_SHAKE, out) };
+                }
+                #[cfg(all(
+                    target_arch = "x86_64",
+                    target_pointer_width = "64",
+                    any(feature = "std", target_feature = "avx2")
+                ))]
+                if matches!(out.len(), 32 | 64) && keccak::digest(data, $rate, DOMAIN_SHAKE, out) {
+                    return;
+                }
                 let mut h = Self::new();
                 h.update(data);
                 h.finalize_xof(out);

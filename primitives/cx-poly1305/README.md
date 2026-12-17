@@ -1,7 +1,6 @@
 # cx-poly1305
 
-Poly1305 one-time authenticator from [RFC 8439]. The portable core uses radix
-2⁶⁵, with AVX2 on x86, AVX-512F and IFMA on x86-64, and NEON on little-endian AArch64.
+Poly1305 one-time authenticator from [RFC 8439].
 `no_std` by default, with no runtime dependencies.
 
 **Use a fresh key for each message.** Derive one per message as in
@@ -22,12 +21,13 @@ fn tag(key: &[u8; 32], chunks: &[&[u8]]) -> [u8; 16] {
 ```
 
 For a single slice, use `cx_poly1305::poly1305(key, msg)`. Compare received
-tags in constant time. The key and internal state are not zeroized on drop.
+tags in constant time.
 
 ## Features
 
-- **`std`** enables runtime detection for the x86 backends. In a default
-  build, hardware selection uses compile-time target features.
+- **`erase`** wipes the stored key, accumulator and buffer on drop. The caller
+  owns the original key. Temporary copies may remain.
+- **`std`** enables runtime CPU detection.
 
 ## License
 

@@ -54,6 +54,9 @@ pub(crate) unsafe fn compress(state: &mut [u32; 8], data: &[u8]) {
 /// The CPU must support SHA, SSE2 and SSSE3.
 #[target_feature(enable = "sha,sse2,ssse3")]
 pub(super) unsafe fn digest_short(data: &[u8]) -> [u8; 32] {
+    #[cfg(feature = "erase")]
+    use cx_erase::Erase;
+
     debug_assert!(data.len() < 2 * BLOCK - 8);
     let mut state = H256;
     // SAFETY: each branch passes complete blocks with the required features enabled.
@@ -66,6 +69,8 @@ pub(super) unsafe fn digest_short(data: &[u8]) -> [u8; 32] {
                 block[32] = 0x80;
                 block[BLOCK - 8..].copy_from_slice(&256u64.to_be_bytes());
                 blocks::<false>(&mut state, &block);
+                #[cfg(feature = "erase")]
+                block[..32].erase(); // The second half is fixed padding.
             }
             len if len > BLOCK => {
                 // A fixed-width first copy avoids a load stall in the first rounds.
@@ -75,14 +80,21 @@ pub(super) unsafe fn digest_short(data: &[u8]) -> [u8; 32] {
                 both[len] = 0x80;
                 both[2 * BLOCK - 8..].copy_from_slice(&((len as u64) * 8).to_be_bytes());
                 blocks::<false>(&mut state, &both);
+                #[cfg(feature = "erase")]
+                both.erase();
             }
             len => {
                 let mut block = [0; 2 * BLOCK];
                 blocks::<false>(&mut state, super::pad(&mut block, data, len));
+                #[cfg(feature = "erase")]
+                block.erase();
             }
         }
     }
-    super::output(state)
+    let digest = super::output(state);
+    #[cfg(feature = "erase")]
+    state.erase();
+    digest
 }
 
 // Expanded W + K for the padding block following a 64-byte message.

@@ -33,7 +33,7 @@ pub(super) fn detected() -> bool {
 }
 
 // The assembly addresses these fields RIP-relative, at offsets 0, 512, 544 and 576, so
-// TABLES must lie within 2 GiB of the code, as OpenSSL's tables must.
+// TABLES must lie within 2 GiB of the code.
 #[repr(C, align(64))]
 struct Tables {
     // Each row of four round constants appears once per lane.
